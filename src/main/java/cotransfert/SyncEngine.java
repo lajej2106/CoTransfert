@@ -99,6 +99,7 @@ public final class SyncEngine {
     private Watcher watcher;
     private volatile boolean running = true;
     private String rootName = "";
+    private String role = "";
     /** Memoire des choix explicites (voir {@link Conflicts.Memo}). */
     private final Conflicts.Memo memo;
     /** Decisions du recepteur et ecritures d'une resolution ; aussi l'arret du moteur. */
@@ -113,6 +114,25 @@ public final class SyncEngine {
     private final Map<String, long[]> suppressUpsert = new ConcurrentHashMap<>();
     /** Anti-echo : fichiers que NOUS venons de supprimer (rel -> horodatage). */
     private final Map<String, Long> suppressDelete = new ConcurrentHashMap<>();
+
+    /**
+     * Fichiers recus que l'on n'a pas encore pu ecrire parce que la cible etait
+     * tenue ouverte par une autre application (journal applicatif verrouille sous
+     * Windows). Le contenu reste dans tmp ; on le repose des que le fichier se
+     * libere, sans jamais couper la session (le reste du flux continue). Si la
+     * session s'arrete avant, l'index n'a pas bouge pour ces fichiers : le pair
+     * les renverra a la prochaine reconciliation (aucune perte silencieuse). */
+    private final Map<String, Pending> pending = new ConcurrentHashMap<>();
+
+    private static final class Pending {
+        final Transfer.Msg m; final Path tmp; final Conflicts.Memo.Peer choice;
+        Pending(Transfer.Msg m, Path tmp, Conflicts.Memo.Peer choice) { this.m = m; this.tmp = tmp; this.choice = choice; }
+    }
+
+    /** Cible impossible a ecrire maintenant (verrou d'une autre appli) : a reessayer. */
+    private static final class TargetBusy extends IOException {
+        TargetBusy(String rel, IOException cause) { super(rel + ": " + cause.getMessage(), cause); }
+    }
 
     public SyncEngine(Path dir, boolean isMaster, ConflictPolicy policy) {
         this.dir = dir.toAbsolutePath().normalize();
@@ -135,6 +155,7 @@ public final class SyncEngine {
     public void run(Transfer.Session s, String role, String rootName) {
         this.session = s;
         this.rootName = rootName;
+        this.role = role;
         status.setPath(rootName, dir.toString());
         status.setChannel(rootName, s.channel());
         status.setState(rootName, Status.State.CONNECTING);
@@ -182,6 +203,9 @@ public final class SyncEngine {
         } finally {
             running = false;
             status.setState(rootName, Status.State.OFFLINE);
+            // Versions recues jamais ecrites (cible restee verrouillee) : on jette les tmp.
+            // L'index ne les connait pas, donc le pair les renverra a la prochaine session.
+            for (String rel : new java.util.ArrayList<>(pending.keySet())) dropPending(rel);
             if (watcher != null) watcher.close();
             index.save();
             s.close();
@@ -206,6 +230,9 @@ public final class SyncEngine {
         long lastIndexSave = System.currentTimeMillis();
         while (running) {
             try {
+                // Fichiers recus qu'une cible verrouillee empechait d'ecrire : on les repose
+                // des qu'elle se libere, sans jamais avoir coupe la session entre-temps.
+                retryPending();
                 // L'index evolue a chaque fichier applique : on le persiste regulierement
                 // pour qu'un arret brutal ne fasse pas passer ces fichiers pour des conflits.
                 if (System.currentTimeMillis() - lastIndexSave > 15_000) {
@@ -584,7 +611,9 @@ public final class SyncEngine {
         if (!Files.isRegularFile(abs)) return false;
         long size = Files.size(abs);
         long mtime = Files.getLastModifiedTime(abs).toMillis();
-        long hash = Index.hashFile(abs);
+        // Empreinte bornee a la taille qu'on va reellement envoyer : un journal qui
+        // grossit pendant l'envoi ne doit pas faire diverger empreinte et contenu.
+        long hash = Index.hashPrefix(abs, size);
         Transfer.Msg m = new Transfer.Msg();
         m.op = Transfer.OP_FILE;
         m.relPath = rel;
@@ -836,13 +865,55 @@ public final class SyncEngine {
         if (excluded(rel)) { Files.deleteIfExists(tmp); return; }
 
         synchronized (gate) {
+            // Une version anterieure du meme fichier attendait encore (cible verrouillee) :
+            // elle est perimee, ce cadre-ci la remplace.
+            dropPending(rel);
             // Ce cadre est-il le choix explicite annonce par le pair (cadre de marque) ?
             Conflicts.Memo.Peer mark = memo.takePeer(rel);
             Conflicts.Memo.Peer choice = mark != null && mark.kept() == m.hash ? mark : null;
             try {
                 applyIncoming(m, tmp, rel, choice);
-            } finally {
                 if (choice != null) sendMark(OP_RESOLVED_ACK, rel, m.hash, 0);
+            } catch (TargetBusy busy) {
+                // La cible est tenue ouverte par une autre appli : on NE casse PAS la
+                // session. Le contenu attend dans tmp et sera repose des qu'elle se libere
+                // (acquittement d'un eventuel choix differe a ce moment-la, lui aussi).
+                pending.put(rel, new Pending(m, tmp, choice));
+                Agent.log("%s: %s occupe, mise a jour en attente (%s)", role, rel, busy.getMessage());
+                status.log(rootName, "en attente (fichier occupe): " + rel);
+            }
+        }
+    }
+
+    /** Oublie une version en attente pour ce fichier (perimee ou remplacee) et jette son tmp. */
+    private void dropPending(String rel) {
+        Pending p = pending.remove(rel);
+        if (p != null) { try { Files.deleteIfExists(p.tmp); } catch (IOException ignore) { } }
+    }
+
+    /**
+     * Repose les fichiers en attente dont la cible s'est liberee. Appele periodiquement
+     * par le thread de remontee d'etat ; sous le verrou du recepteur, donc jamais en
+     * concurrence avec l'application d'un cadre entrant.
+     */
+    private void retryPending() {
+        if (pending.isEmpty()) return;
+        for (String rel : new java.util.ArrayList<>(pending.keySet())) {
+            synchronized (gate) {
+                Pending p = pending.get(rel);
+                if (p == null) continue;
+                try {
+                    applyIncoming(p.m, p.tmp, rel, p.choice);
+                    pending.remove(rel);
+                    if (p.choice != null) sendMark(OP_RESOLVED_ACK, rel, p.m.hash, 0);
+                    Agent.log("%s: %s enfin applique (fichier libere)", role, rel);
+                    status.log(rootName, "applique apres liberation: " + rel);
+                } catch (TargetBusy still) {
+                    // Toujours occupe : on reessaiera au prochain tour.
+                } catch (IOException io) {
+                    // Autre erreur d'ecriture : on garde en attente plutot que de couper la session.
+                    Agent.log("%s: %s toujours non applique (%s)", role, rel, io.getMessage());
+                }
             }
         }
     }
@@ -1009,13 +1080,24 @@ public final class SyncEngine {
 
     /** Pose le contenu temporaire sur la cible de facon atomique, avec anti-echo. */
     private void applyTmp(Path tmp, Path target, String rel, long hash) throws IOException {
-        Files.createDirectories(target.getParent());
+        try {
+            Files.createDirectories(target.getParent());
+        } catch (IOException e) {
+            throw new TargetBusy(rel, e);   // dossier parent inaccessible : on reessaiera
+        }
         suppressUpsert.put(rel, new long[]{ hash, System.currentTimeMillis() });
         try {
-            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (IOException atomicFail) {
-            // ATOMIC_MOVE indisponible (ex. volumes differents) : repli non atomique
-            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            try {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException atomicFail) {
+                // ATOMIC_MOVE indisponible (ex. volumes differents) : repli non atomique
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException move) {
+            // La cible est tenue ouverte par une autre application (journal verrouille
+            // sous Windows) : on ne casse pas la session, le contenu reste dans tmp.
+            suppressUpsert.remove(rel);
+            throw new TargetBusy(rel, move);
         }
         localManifest.put(rel, new Index.State(hash, 0, 0));
         // Si le .syncignore vient d'etre recu, on recharge les regles a chaud.
@@ -1029,6 +1111,8 @@ public final class SyncEngine {
         String rel = m.relPath;
         if (excluded(rel)) return;
         synchronized (gate) {
+            // Une version en attente (cible verrouillee) devient caduque : le pair supprime ce fichier.
+            dropPending(rel);
             // Suppression annoncee par le pair comme un choix explicite ("garder ma version", fichier disparu) ?
             Conflicts.Memo.Peer mark = memo.takePeer(rel);
             boolean choice = mark != null && mark.kept() == Transfer.BASE_ABSENT;

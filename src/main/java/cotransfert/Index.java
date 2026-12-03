@@ -65,6 +65,30 @@ public final class Index {
         return crc.getValue();
     }
 
+    /**
+     * Empreinte des {@code len} PREMIERS octets du fichier (meme calcul que
+     * {@link #hashFile}). Un journal qui grossit pendant qu'on l'envoie change de
+     * taille entre la lecture de la taille et celle du contenu : en bornant les
+     * deux a la meme longueur, l'empreinte annoncee correspond exactement aux
+     * octets transmis, sinon le pair garde une reference fausse et voit ensuite
+     * des conflits qui n'existent pas.
+     */
+    public static long hashPrefix(Path p, long len) throws IOException {
+        CRC32C crc = new CRC32C();
+        byte[] buf = new byte[1 << 20];
+        long remaining = len;
+        try (InputStream in = Files.newInputStream(p)) {
+            while (remaining > 0) {
+                int want = (int) Math.min(buf.length, remaining);
+                int n = in.read(buf, 0, want);
+                if (n < 0) break;   // fichier raccourci entre-temps : on hache ce qui existe
+                crc.update(buf, 0, n);
+                remaining -= n;
+            }
+        }
+        return crc.getValue();
+    }
+
     // --- persistance -------------------------------------------------------
 
     public synchronized void load() {
