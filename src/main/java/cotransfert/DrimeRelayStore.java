@@ -439,7 +439,12 @@ public final class DrimeRelayStore implements RelayStore {
         try {
             api("POST", "/file-entries/delete", sb.toString());
         } catch (ApiException e) {
-            if (e.status != 404) throw e;
+            // 404 comme 422 ("entry ids selectionne pas valide") : l'entree n'existe
+            // plus cote serveur, la suppression a deja son effet. Comme partout ailleurs
+            // dans ce store (put0, resolveDuplicate), on considere ce refus comme benin,
+            // sinon un identifiant perime fait tomber toute la session et declenche un
+            // re-scan complet du dossier a chaque reconciliation.
+            if (e.status != 404 && e.status != 422) throw e;
         }
     }
 
