@@ -1,3 +1,5 @@
 # Les scripts Windows gardent des fins de ligne CRLF, meme dans une archive telechargee
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
+# Les scripts POSIX gardent des fins de ligne LF (sinon #!/bin/sh casse sous Linux/macOS)
+*.sh text eol=lf
