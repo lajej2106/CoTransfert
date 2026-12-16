@@ -1,0 +1,12 @@
+[package]
+name = "cotransfert-hub"
+version = "0.1.0"
+edition = "2021"
+description = "Portage Rust du cote hub (serveur) de CoTransfert : ecoute le lien direct et parle le meme protocole de cadres que le client Java. Pas d'IHM web."
+
+[[bin]]
+name = "cotransfert-hub"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
