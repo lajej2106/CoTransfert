@@ -31,7 +31,11 @@ fn table() -> &'static [u32; 256] {
             let mut crc = i as u32;
             let mut j = 0;
             while j < 8 {
-                crc = if crc & 1 != 0 { (crc >> 1) ^ POLY } else { crc >> 1 };
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ POLY
+                } else {
+                    crc >> 1
+                };
                 j += 1;
             }
             t[i] = crc;
@@ -68,6 +72,13 @@ impl Default for Crc32c {
     fn default() -> Self {
         Crc32c::new()
     }
+}
+
+/// CRC-32C d'un contenu en memoire (valeur finale 32 bits non signee).
+pub fn crc32c(b: &[u8]) -> u32 {
+    let mut c = Crc32c::new();
+    c.update(b);
+    c.value()
 }
 
 /// CRC-32C de tout le contenu du fichier, rendu en i64 (toujours >= 0).
@@ -148,8 +159,13 @@ impl Index {
     pub fn iter(&self) -> impl Iterator<Item = (&String, &State)> {
         self.map.iter()
     }
+    pub fn keys(&self) -> Vec<String> {
+        self.map.keys().cloned().collect()
+    }
 
     pub fn load(&mut self) {
+        self.map.clear();
+        self.dirty = false;
         if !self.file.exists() {
             return;
         }
@@ -161,7 +177,7 @@ impl Index {
                     }
                 }
             }
-            Err(e) => eprintln!("index: lecture impossible ({e}), on repart a vide"),
+            Err(e) => crate::log!("index: lecture impossible ({e}), on repart a vide"),
         }
     }
 
@@ -174,7 +190,7 @@ impl Index {
     pub fn save(&mut self) {
         self.dirty = false;
         if let Err(e) = self.try_save() {
-            eprintln!("index: sauvegarde impossible ({e})");
+            crate::log!("index: sauvegarde impossible ({e})");
         }
     }
 
@@ -190,7 +206,7 @@ impl Index {
             }
             w.flush()?;
         }
-        fs::rename(&tmp, &self.file)
+        crate::util::move_atomic(&tmp, &self.file)
     }
 }
 
@@ -236,7 +252,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(".cotransfert")).unwrap();
         let mut a = Index::new(&dir);
         a.put("sous/fichier a espaces.txt", State::new(42, 1000, 7));
-        a.put("autre.bin", State::new(-1_i64 & 0xFFFF_FFFF, 2000, 0));
+        a.put("autre.bin", State::new(0xFFFF_FFFF, 2000, 0));
         a.save();
 
         let mut b = Index::new(&dir);

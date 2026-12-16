@@ -1,50 +1,81 @@
-# cotransfert-hub (portage Rust du cote hub)
+# cotransfert-hub : le cote hub de CoTransfert, en Rust
 
-Portage **du seul cote hub (serveur)** de CoTransfert en Rust, pour Linux.
-Compatible sur le fil avec le **client Java** (meme protocole de cadres, meme
-CRC-32C) : le client peut etre sous Linux ou Windows. **Pas d'IHM web.**
+Portage **du seul cote hub** de CoTransfert. Il est **compatible avec les
+clients Java existants** sur tous les plans du fil : meme protocole de cadres,
+memes manifestes et empreintes (CRC-32C), memes lots et acquittements sur les
+canaux par lots, meme chiffrement (X25519 + AES-256-GCM, PBKDF2), memes fichiers
+de travail (`.cotransfert/index.tsv`, `resolutions.tsv`, `conflicts.log`,
+spool `mailbox/`). Un hub Java peut etre remplace par ce hub sur les memes
+dossiers sans resynchronisation.
 
-Le hub ecoute ; le client compose la connexion (une seule connexion TCP
-persistante full-duplex, lien direct en clair).
+Le **client reste l'agent Java** (`cotransfert.jar`) : c'est lui qui tourne sur
+les postes verrouilles (aucun executable natif, voir `CLAUDE.md`). Ce binaire
+vise le poste **hub**, qui peut accepter une connexion entrante (Linux, Windows
+ou macOS ; aucune installation, aucun droit administrateur).
+
+## Canaux
+
+Un seul canal a la fois, le meme que sur le client (`channel=`) :
+
+| Canal    | Support | Notes |
+|----------|---------|-------|
+| `direct` | Cable USB-C / Thunderbolt (lien APIPA 169.254/16), ou tout lien ou le client joint le hub en TCP (port 47777) | Decouverte automatique (beacon UDP 47778). En clair seulement sur le lien direct ou la boucle locale ; ailleurs, `secret=` obligatoire. |
+| `drime`  | Stockage en ligne Drime, par son API REST | `drime.token=` et `secret=` obligatoires (tout est chiffre). HTTPS sortant uniquement. |
+| `disque` | Dossier relais (partage, support amovible) | `relay=` ; utile aussi pour les essais. |
+
+Changer de canal ne perd rien : les lots non acquittes restent dans le spool et
+sont redeposes dans le nouveau canal ; ils ne sont abandonnes qu'une fois le
+lien direct reconcilie.
 
 ## Construire et tester
 
 ```bash
-cargo build --release
-cargo test
+cargo build --release          # binaire : target/release/cotransfert-hub
+cargo test                     # tests unitaires
+e2e/build-java.sh              # construit le client Java de reference
+e2e/e2e.sh tout                # hub Rust <-> client Java : direct, direct chiffre, disque, drime
 ```
 
-Aucune dependance externe (std uniquement).
+Les essais de bout en bout tournent sur une seule machine (Linux ou WSL) contre
+le **vrai client Java** ; le canal drime utilise le faux serveur des tests Java
+(`FakeDrimeServer`) : aucun service reel n'est appele.
+
+Dependances : bibliotheques Rust repandues et auditees, uniquement la ou la
+bibliotheque standard ne suffit pas (crypto `aes-gcm`/`x25519-dalek`/`pbkdf2`,
+TLS `ureq`+`rustls`, zlib `miniz_oxide`, surveillance `notify`, JSON `serde_json`).
 
 ## Lancer
 
 ```bash
-cotransfert-hub <dossier-a-synchroniser> [--slave] \
-    [--policy keep-both|master-wins|newer-wins] [--port <n>]
+cotransfert-hub --config ~/cotransfert/cotransfert.conf      # cas normal
+cotransfert-hub /srv/sync/MonProjet --name MonProjet          # mode simple : un dossier, lien direct
+cotransfert-hub --new-secret                                  # genere un secret partage
 ```
 
-- Le hub est **maitre** par defaut (`--slave` pour l'inverse).
-- Politique de conflit par defaut : `keep-both`.
-- `--port` permet de tourner a cote du hub Java (port 47777) pendant la bascule.
+- Configuration : `cotransfert.conf` (meme format que l'agent Java, voir
+  `packaging/cotransfert.conf.exemple`), par defaut a cote du binaire.
+- Journal : `cotransfert-hub.log` a cote de la configuration (tournant, 5 Mio).
+- Le processus se surveille lui-meme : il relance son travailleur apres un
+  changement de reglage (code 75) ou un incident. Sous Linux, un service
+  **utilisateur** systemd est fourni (`packaging/cotransfert-hub.service`).
 
-## Ce qui est porte
+## API locale (boucle locale seulement)
 
-- Codec de cadres compatible bit pour bit (`frame.rs`).
-- CRC-32C identique au JDK (`index.rs`) + index de reference persiste en TSV.
-- Scan initial, echange des manifestes, **reconciliation** (dernier modifie
-  gagne, suppressions hors-ligne).
-- Boucle recepteur ; application des fichiers et suppressions entrants.
-- **Conflits** : `keep-both` (copie `.conflict-peer-<horodatage>`),
-  `master-wins`, `newer-wins`. Ecriture atomique (tmp puis renommage).
-- Resolution de chemin durcie (`relpath.rs`) : aucune sortie de la racine.
+Memes routes et meme forme que l'agent Java, pour le serveur MCP (`mcp/`) :
+`GET /api/status`, `GET /api/conflicts`, `POST /api/conflicts/resolve`,
+`GET /api/log`, `GET /api/config`, `POST /api/config` (politique de conflit),
+`POST /api/channel`, `POST /api/quit`. Port 47790 (`--web-port`). Les POST
+exigent `Content-Type: application/json` et `X-CoTransfert: 1`.
 
-## Ce qui n'est PAS (encore) porte
+Ouvertes au lien direct : `/api/status` (lecture seule, pair en lien local) et,
+avec un secret sur le canal direct, `/maj/liste` et `/maj/fichier` : le client
+y publie (PUT) puis y lit la mise a jour scellee du `cotransfert.jar`.
 
-- `Watcher` live + anti-echo (suppressUpsert/suppressDelete).
-- `.syncignore` synchronise et sa logique de modele. Ici `.cotransfert` est
-  exclu en entier : `.syncignore` n'est ni synchronise ni honore.
-- Resolution interactive des conflits (emission d'`OP_RESOLVED`/`OP_RESOLVED_ACK`,
-  pilotee par l'IHM web, hors perimetre). Les cadres recus sont draines sans effet.
-- Fichiers en attente sur cible verrouillee (Pending/TargetBusy), remontee
-  d'etat `OP_STATUS`, changements hors session, session chiffree (AES-GCM),
-  beacon de decouverte, tampons socket 8 Mio.
+## Ce qui n'est pas porte
+
+- Partage clavier-souris (`km`) : la connexion est refusee proprement.
+- Page web (IHM) : remplacee par la configuration fichier et l'API locale.
+- Canal `webdav` (non demande pour le hub).
+- Valise (`--export`/`--import`).
+- Les copies de conflit sont horodatees en UTC (le Java : heure locale) ; leur
+  format est identique.

@@ -1,0 +1,21 @@
+# Service UTILISATEUR (systemd --user) : aucun droit administrateur.
+#   mkdir -p ~/.config/systemd/user ~/cotransfert
+#   cp cotransfert-hub ~/cotransfert/ && cp cotransfert.conf ~/cotransfert/
+#   cp cotransfert-hub.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now cotransfert-hub
+#   loginctl enable-linger "$USER"     # optionnel : tourne aussi hors session ouverte
+# Journal : ~/cotransfert/cotransfert-hub.log (et journalctl --user -u cotransfert-hub).
+[Unit]
+Description=CoTransfert (hub)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/cotransfert/cotransfert-hub --config %h/cotransfert/cotransfert.conf
+Restart=on-failure
+RestartSec=10
+# Le hub se relance lui-meme (code 75) apres un changement de reglage par l'API.
+SuccessExitStatus=0
+
+[Install]
+WantedBy=default.target

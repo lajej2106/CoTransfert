@@ -67,6 +67,25 @@ environnement particulier. Exemples de chemins : `C:\work\MonProjet`.
   réglé sur le lien direct avec un secret, `/maj/liste` et `/maj/fichier` (les
   deux fichiers scellés de la mise à jour, rien d'autre — voir `MajRoutes`).
 
+## Hub en Rust (`rust-hub/`)
+
+`rust-hub/` est un **portage du seul cote hub**, pour un poste hub qui accepte
+d'executer un binaire natif (il n'est jamais deploye sur un poste client
+verrouille). Regles propres :
+
+- Le **client reste l'agent Java** : les regles 1 a 6 et les contraintes Java
+  ci-dessous s'appliquent toujours au client et a l'agent Java.
+- Compatibilite **sur le fil et sur disque** avec l'agent Java : cadres,
+  manifestes, CRC-32C, lots et acquittements, chiffrement, fichiers de
+  `.cotransfert/`, `cotransfert.conf`. Toute evolution du protocole Java se
+  reporte dans `rust-hub/`, et inversement.
+- Canaux portes : `direct`, `drime`, `disque`. Pas de `km`, pas de page web
+  (l'API locale garde les routes utilisees par `mcp/`).
+- Aucun droit administrateur (service **utilisateur** systemd au besoin).
+- Dependances : bibliotheques auditees, seulement la ou std ne suffit pas.
+- Tests : `cargo test`, puis `rust-hub/e2e/e2e.sh tout` (hub Rust contre le
+  vrai client Java ; canal drime contre `FakeDrimeServer`).
+
 ## Build
 
 ```bash

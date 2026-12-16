@@ -82,8 +82,8 @@ pub fn read_header<R: Read>(r: &mut R) -> io::Result<Header> {
     let path_len = read_u16(r)? as usize;
     let mut path = vec![0u8; path_len];
     r.read_exact(&mut path)?;
-    let rel_path =
-        String::from_utf8(path).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    // Meme tolerance que `new String(bytes, "UTF-8")` cote Java.
+    let rel_path = String::from_utf8_lossy(&path).into_owned();
     Ok(Header {
         op,
         rel_path,
@@ -96,7 +96,11 @@ pub fn read_header<R: Read>(r: &mut R) -> io::Result<Header> {
 
 /// Ecrit l'en-tete puis, si `size > 0`, streame `size` octets depuis `src`.
 /// Ne flushe pas (l'appelant decide quand vider le tampon).
-pub fn write_frame<W: Write, R: Read + ?Sized>(w: &mut W, h: &Header, src: &mut R) -> io::Result<()> {
+pub fn write_frame<W: Write, R: Read + ?Sized>(
+    w: &mut W,
+    h: &Header,
+    src: &mut R,
+) -> io::Result<()> {
     let path = h.rel_path.as_bytes();
     if path.len() > u16::MAX as usize {
         return Err(io::Error::new(
@@ -197,7 +201,7 @@ mod tests {
         write_frame(&mut wire, &h, &mut Cursor::new(payload.clone())).unwrap();
 
         // Cadrage attendu : 1 + 2 + path + 4*8 + contenu.
-        let path_len = h.rel_path.as_bytes().len();
+        let path_len = h.rel_path.len();
         assert_eq!(wire.len(), 1 + 2 + path_len + 32 + payload.len());
 
         let mut r = Cursor::new(wire);

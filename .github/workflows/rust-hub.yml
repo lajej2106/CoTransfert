@@ -1,0 +1,66 @@
+# Hub en Rust (rust-hub/) : tests sur les trois systemes, essais de bout en bout
+# contre le vrai client Java (Linux), binaires de publication en artefacts.
+name: rust-hub
+
+on:
+  push:
+    branches: [main, rust-hub]
+    paths: ['rust-hub/**', 'src/**', '.github/workflows/rust-hub.yml']
+  pull_request:
+    paths: ['rust-hub/**', 'src/**', '.github/workflows/rust-hub.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-hub-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust-hub
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy (aucun avertissement tolere)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests unitaires
+        run: cargo test
+      - name: Binaire de publication
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cotransfert-hub-${{ matrix.os }}
+          path: |
+            rust-hub/target/release/cotransfert-hub
+            rust-hub/target/release/cotransfert-hub.exe
+          if-no-files-found: error
+
+  e2e:
+    name: Bout en bout (hub Rust <-> client Java)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Client Java de reference
+        run: rust-hub/e2e/build-java.sh
+      - name: Direct, direct chiffre, disque, drime
+        run: rust-hub/e2e/e2e.sh tout

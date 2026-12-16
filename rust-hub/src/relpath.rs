@@ -54,7 +54,10 @@ mod tests {
     #[test]
     fn accepte_un_chemin_normal() {
         let p = resolve_under(root(), "sous-dossier/fichier a espaces.txt").unwrap();
-        assert_eq!(p, Path::new("/sync/MonProjet/sous-dossier/fichier a espaces.txt"));
+        assert_eq!(
+            p,
+            Path::new("/sync/MonProjet/sous-dossier/fichier a espaces.txt")
+        );
     }
 
     #[test]

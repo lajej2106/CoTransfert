@@ -1,41 +1,34 @@
-//! Moteur de synchronisation full-duplex, cote hub, en Rust.
+//! Moteur de synchronisation full-duplex : portage complet de `cotransfert.SyncEngine`.
 //!
-//! Portage du coeur de `cotransfert.SyncEngine` : scan initial -> echange des
-//! manifestes -> reconciliation (dernier modifie gagne, suppressions) ->
-//! application des cadres entrants avec gestion des conflits (keep-both par
-//! defaut, master-wins, newer-wins), sans jamais de perte silencieuse.
+//! Scan initial -> choix de conflit faits hors session et changements hors
+//! session -> echange des manifestes -> reconciliation (dernier modifie gagne,
+//! suppressions hors-ligne) -> surveillance live (anti-echo) -> application des
+//! cadres entrants, conflits (keep-both par defaut, master-wins, newer-wins),
+//! choix explicites croises (OP_RESOLVED / OP_RESOLVED_ACK), `.syncignore`
+//! synchronise, fichiers en attente sur cible verrouillee, remontee d'etat
+//! (OP_STATUS). Jamais de perte silencieuse.
 //!
-//! PORTE DANS CE MODULE :
-//!   - scan de l'arbre local, exclusions de base (.cotransfert, copies de conflit) ;
-//!   - manifeste (format TSV identique au Java) : envoi, reception, reconciliation ;
-//!   - boucle recepteur ; application fichier/suppression ; conflits keep-both ;
-//!   - ecriture atomique (fichier temporaire puis renommage).
-//!
-//! PAS ENCORE PORTE (jalons suivants, cf. TODO) :
-//!   - Watcher live + anti-echo (suppressUpsert/suppressDelete) ;
-//!   - .syncignore synchronise et sa logique de modele (ici : .cotransfert exclu
-//!     en entier, donc .syncignore n'est ni synchronise ni honore) ;
-//!   - resolution interactive des conflits (OP_RESOLVED/ACK a l'emission : pilotee
-//!     par l'IHM web, hors perimetre). Les cadres OP_RESOLVED/ACK recus sont
-//!     draines sans effet ;
-//!   - fichiers en attente sur cible verrouillee (Pending/TargetBusy), remontee
-//!     d'etat OP_STATUS, changements hors session.
+//! Le moteur ne parle qu'a une `Session` : lien direct ou canal par lots.
 
+use crate::conflicts::{self, Item, Memo, Peer};
 use crate::frame::{
-    self, Header, BASE_ABSENT, BASE_UNKNOWN, MANIFEST_PATH, OP_DELETE, OP_FILE,
+    Header, BASE_ABSENT, BASE_UNKNOWN, MANIFEST_PATH, OP_DELETE, OP_FILE, OP_MANIFEST, OP_PING,
+    OP_RESOLVED, OP_RESOLVED_ACK, OP_STATUS,
 };
 use crate::index::{self, Index, State};
 use crate::relpath;
-use crate::session::{self, SharedWriter};
-use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, BufReader, Write};
-use std::net::TcpStream;
+use crate::session::{self, Session};
+use crate::status;
+use crate::syncignore::{self, SyncIgnore, IGNORE_REL, META};
+use crate::util;
+use crate::watcher::{self, Kind, Watcher};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
 
 /// Politique de resolution des conflits (identique a `SyncEngine.ConflictPolicy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,96 +38,383 @@ pub enum ConflictPolicy {
     NewerWins,
 }
 
-/// Suffixe des copies de conflit ; 15 caracteres d'horodatage suivent.
-const COPY_TAG: &str = ".conflict-peer-";
+const SUPPRESS_TTL_MS: i64 = 10_000;
 
-/// Etat partage entre le recepteur et les threads d'envoi (le verrou "gate").
-struct Shared {
-    index: Index,
-    /// Etat local courant (rel -> etat), alimente par le scan puis les applications.
-    local: HashMap<String, State>,
+/// Version recue en attente : la cible etait tenue ouverte par une autre application.
+struct Pending {
+    m: Header,
+    tmp: PathBuf,
+    choice: Option<Peer>,
 }
 
-/// Contexte immuable d'une session de sync.
-struct Engine {
+struct Gate {
+    pending: HashMap<String, Pending>,
+    stopped: bool,
+}
+
+/// Erreur d'application d'un fichier recu.
+enum ApplyErr {
+    /// Cible impossible a ecrire maintenant (verrou d'une autre application) : a reessayer.
+    Busy(io::Error),
+    Io(io::Error),
+}
+
+impl From<io::Error> for ApplyErr {
+    fn from(e: io::Error) -> Self {
+        ApplyErr::Io(e)
+    }
+}
+
+pub struct Engine {
     dir: PathBuf,
     tmp_dir: PathBuf,
+    conflicts_log: PathBuf,
     is_master: bool,
     policy: ConflictPolicy,
     root_name: String,
-    shared: Arc<Mutex<Shared>>,
-    writer: SharedWriter,
+    role: String,
+    session: Arc<dyn Session>,
+    ignore: SyncIgnore,
+    running: AtomicBool,
+    gate: Mutex<Gate>,
+    index: Mutex<Index>,
+    memo: Mutex<Memo>,
+    /// Etat local courant (rel -> etat), alimente par le scan puis les ecritures.
+    local: Mutex<HashMap<String, State>>,
+    /// Anti-echo : fichiers que NOUS venons d'ecrire (rel -> empreinte, date).
+    suppress_upsert: Mutex<HashMap<String, (i64, i64)>>,
+    /// Anti-echo : fichiers que NOUS venons de supprimer (rel -> date).
+    suppress_delete: Mutex<HashMap<String, i64>>,
+    reconciler: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// Lance la synchronisation sur une connexion acceptee, apres le HELLO.
-/// Bloque jusqu'a la fin du flux (EOF ou erreur).
-pub fn run_hub(
-    reader: BufReader<TcpStream>,
-    writer: SharedWriter,
-    dir: &Path,
-    is_master: bool,
-    policy: ConflictPolicy,
-    root_name: &str,
-) -> io::Result<()> {
-    let dir = dir
-        .canonicalize()
-        .unwrap_or_else(|_| dir.to_path_buf());
-    let tmp_dir = dir.join(".cotransfert").join("tmp");
-    fs::create_dir_all(&tmp_dir)?;
-
-    let mut idx = Index::new(&dir);
-    idx.load();
-    let local = scan_local(&dir);
-    log(format_args!(
-        "hub: scan initial = {} fichier(s) sous {}",
-        local.len(),
-        dir.display()
-    ));
-
-    let eng = Engine {
-        dir,
-        tmp_dir,
-        is_master,
-        policy,
-        root_name: root_name.to_string(),
-        shared: Arc::new(Mutex::new(Shared { index: idx, local })),
-        writer,
-    };
-
-    // Notre manifeste part en premier (le recepteur du pair le reconciliera).
-    eng.send_manifest()?;
-
-    // Boucle recepteur : ce thread est le SEUL lecteur du flux.
-    let result = eng.receiver_loop(reader);
-
-    // Persistance finale de l'index.
-    if let Ok(mut g) = eng.shared.lock() {
-        g.index.save();
-    }
-    result
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Engine {
-    // --- exclusions --------------------------------------------------------
-
-    /// Exclusions de base (cf. TODO : .syncignore non gere ici).
-    fn excluded(&self, rel: &str) -> bool {
-        rel.is_empty()
-            || rel.contains(COPY_TAG)
-            || rel == ".cotransfert"
-            || rel.starts_with(".cotransfert/")
+    pub fn new(
+        dir: &Path,
+        is_master: bool,
+        policy: ConflictPolicy,
+        session: Arc<dyn Session>,
+        root_name: &str,
+        role: &str,
+    ) -> Arc<Engine> {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let meta = dir.join(META);
+        Arc::new(Engine {
+            tmp_dir: meta.join("tmp"),
+            conflicts_log: meta.join("conflicts.log"),
+            ignore: SyncIgnore::new(&dir),
+            index: Mutex::new(Index::new(&dir)),
+            memo: Mutex::new(Memo::new(&dir)),
+            dir,
+            is_master,
+            policy,
+            root_name: root_name.to_string(),
+            role: role.to_string(),
+            session,
+            running: AtomicBool::new(true),
+            gate: Mutex::new(Gate {
+                pending: HashMap::new(),
+                stopped: false,
+            }),
+            local: Mutex::new(HashMap::new()),
+            suppress_upsert: Mutex::new(HashMap::new()),
+            suppress_delete: Mutex::new(HashMap::new()),
+            reconciler: Mutex::new(None),
+        })
     }
 
-    // --- manifeste ---------------------------------------------------------
+    fn running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    // =========================================================================
+    //  Point d'entree (bloquant jusqu'a la fin de session)
+    // =========================================================================
+
+    pub fn run(self: &Arc<Self>) {
+        let name = self.root_name.clone();
+        status::set_path(&name, &self.dir.to_string_lossy());
+        status::set_channel(&name, &self.session.channel());
+        status::set_state(&name, status::State::Connecting);
+        let mut watcher: Option<Watcher> = None;
+        if let Err(e) = self.start(&mut watcher) {
+            crate::log!("{}: moteur arrete ({e})", self.role);
+        }
+        self.running.store(false, Ordering::SeqCst);
+        status::set_state(&name, status::State::Offline);
+        drop(watcher);
+        {
+            let mut g = lock(&self.gate);
+            let pend: Vec<String> = g.pending.keys().cloned().collect();
+            for rel in pend {
+                self.drop_pending(&mut g, &rel);
+            }
+        }
+        self.session.close();
+        if let Some(t) = lock(&self.reconciler).take() {
+            let _ = t.join();
+        }
+        {
+            let mut g = lock(&self.gate);
+            g.stopped = true;
+            lock(&self.index).save();
+            lock(&self.memo).save();
+        }
+        conflicts::detach(&name, self);
+    }
+
+    fn start(self: &Arc<Self>, watcher: &mut Option<Watcher>) -> io::Result<()> {
+        fs::create_dir_all(&self.tmp_dir)?;
+        clean_tmp(&self.tmp_dir);
+        let me = Arc::clone(self);
+        conflicts::attach(&self.root_name, &self.dir, self, || {
+            lock(&me.index).load();
+            lock(&me.memo).load();
+        });
+        crate::log!(
+            "{}: moteur de sync demarre sur {} (maitre={}, conflits={:?}, canal={})",
+            self.role,
+            self.dir.display(),
+            self.is_master,
+            self.policy,
+            self.session.channel()
+        );
+
+        // 1) scan initial
+        let scanned = self.scan_local();
+        crate::log!("{}: scan initial = {} fichier(s)", self.role, scanned.len());
+        *lock(&self.local) = scanned;
+
+        // 1bis) choix de conflit faits sans session, puis changements hors session
+        self.flush_resolutions()?;
+        self.push_offline_changes()?;
+
+        // 2) recepteur : ce thread sera le SEUL lecteur du flux
+        let me = Arc::clone(self);
+        let receiver = thread::Builder::new()
+            .name("cotp-receiver".into())
+            .spawn(move || me.receiver_loop())?;
+
+        // 3) notre manifeste
+        self.send_manifest()?;
+
+        // 4) surveillance live
+        let me = Arc::clone(self);
+        let excl = Arc::clone(self);
+        match Watcher::start(
+            &self.dir,
+            move |rel| excl.excluded(rel),
+            move |ev| me.on_local_event(ev),
+        ) {
+            Ok(w) => {
+                crate::log!("{}: surveillance live active", self.role);
+                *watcher = Some(w);
+            }
+            Err(e) => crate::log!("{}: surveillance live indisponible ({e})", self.role),
+        }
+        status::recompute(&self.root_name, true);
+
+        // 5) remontee d'etat vers le pair, fichiers en attente, sauvegardes periodiques
+        let me = Arc::clone(self);
+        thread::Builder::new()
+            .name("cotp-status".into())
+            .spawn(move || me.status_loop())?;
+
+        let _ = receiver.join();
+        Ok(())
+    }
+
+    // =========================================================================
+    //  Remontee d'etat (OP_STATUS) et taches periodiques
+    // =========================================================================
+
+    fn status_loop(&self) {
+        let slow = !self.session.interactive();
+        let mut last_payload = String::new();
+        let mut last_sent: i64 = 0;
+        let mut last_save = util::now_millis();
+        while self.running() {
+            self.retry_pending();
+            if util::now_millis() - last_save > 15_000 {
+                lock(&self.index).save_if_dirty();
+                lock(&self.memo).save();
+                last_save = util::now_millis();
+            }
+            if watcher::take_rescan(&self.dir) {
+                self.rescan();
+            }
+            status::recompute(&self.root_name, true);
+            let payload = status::status_payload(&self.root_name);
+            let age = util::now_millis() - last_sent;
+            let due = !slow || (payload != last_payload && age >= 10_000) || age >= 300_000;
+            if due {
+                last_payload = payload.clone();
+                last_sent = util::now_millis();
+                let b = payload.into_bytes();
+                let h = Header {
+                    op: OP_STATUS,
+                    rel_path: self.root_name.clone(),
+                    size: b.len() as i64,
+                    mod_time: 0,
+                    hash: 0,
+                    base: BASE_UNKNOWN,
+                };
+                if self.session.send(&h, &mut &b[..]).is_err() {
+                    return; // flux coupe
+                }
+            }
+            util::sleep_ms(1500);
+        }
+    }
+
+    // =========================================================================
+    //  Exclusions
+    // =========================================================================
+
+    pub fn excluded(&self, rel: &str) -> bool {
+        self.ignore.ignored(rel)
+    }
+
+    // =========================================================================
+    //  Scan
+    // =========================================================================
+
+    fn scan_local(&self) -> HashMap<String, State> {
+        let mut out = HashMap::new();
+        self.walk(&self.dir, &mut out);
+        out
+    }
+
+    fn walk(&self, cur: &Path, out: &mut HashMap<String, State>) {
+        let Ok(entries) = fs::read_dir(cur) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            let rel = self.rel(&path);
+            if ft.is_dir() {
+                // on descend dans .cotransfert pour y trouver .syncignore ; pas dans les dossiers exclus
+                if rel == META || !self.excluded(&rel) {
+                    self.walk(&path, out);
+                }
+            } else if ft.is_file() {
+                if self.excluded(&rel) {
+                    continue;
+                }
+                match index::hash_file(&path) {
+                    Ok(hash) => {
+                        let md = entry.metadata().ok();
+                        let mtime =
+                            util::system_millis(md.as_ref().and_then(|m| m.modified().ok()));
+                        let size = md.map(|m| m.len() as i64).unwrap_or(0);
+                        out.insert(rel, State::new(hash, mtime, size));
+                    }
+                    Err(e) => crate::log!("scan: {rel} illisible ({e})"),
+                }
+            }
+        }
+    }
+
+    fn rel(&self, abs: &Path) -> String {
+        abs.strip_prefix(&self.dir)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default()
+    }
+
+    /// Chemin local d'un chemin relatif ; None s'il tente de sortir de la racine.
+    fn target(&self, rel: &str) -> Option<PathBuf> {
+        relpath::resolve_under(&self.dir, rel).ok()
+    }
+
+    // =========================================================================
+    //  Changements hors session (avant l'echange des manifestes)
+    // =========================================================================
+
+    /// Suppressions envoyees AVANT notre manifeste (sinon le pair, voyant le
+    /// fichier absent, le repousse) ; fichiers modifies seulement en asynchrone.
+    /// Garde-fous : rien si l'index est vide ; aucune suppression si le dossier
+    /// local est vide alors que l'index ne l'est pas (dossier demonte ?).
+    fn push_offline_changes(&self) -> io::Result<()> {
+        if lock(&self.index).is_empty() {
+            return Ok(());
+        }
+        let async_mode = !self.session.interactive();
+        let (mut files, mut deletes) = (0, 0);
+        let local_empty = lock(&self.local).is_empty();
+        if local_empty {
+            crate::log!(
+                "[ATTENTION] {} est vide alors que l'index connait des fichiers : suppressions NON propagees",
+                self.dir.display()
+            );
+        } else {
+            let entries: Vec<(String, State)> = lock(&self.index)
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            let mut gone = Vec::new();
+            for (rel, st) in entries {
+                if lock(&self.local).contains_key(&rel) {
+                    continue;
+                }
+                if self.excluded(&rel) {
+                    gone.push(rel); // nouvellement ignore : on arrete de suivre, sans supprimer chez le pair
+                    continue;
+                }
+                if self.dir.join(&rel).exists() {
+                    continue; // present mais illisible au scan (verrouille)
+                }
+                self.send_delete(&rel, st.hash)?;
+                gone.push(rel);
+                deletes += 1;
+            }
+            let mut idx = lock(&self.index);
+            for rel in gone {
+                idx.remove(&rel);
+            }
+        }
+        if async_mode {
+            let local: Vec<(String, State)> = lock(&self.local)
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            for (rel, st) in local {
+                let r = lock(&self.index).get(&rel);
+                if r.map(|r| r.hash == st.hash).unwrap_or(false) {
+                    continue;
+                }
+                self.send_counted(&rel, None)?;
+                files += 1;
+            }
+        }
+        if files > 0 || deletes > 0 {
+            lock(&self.index).save();
+            crate::log!(
+                "changements hors session: {files} fichier(s), {deletes} suppression(s) envoye(s)"
+            );
+        }
+        Ok(())
+    }
+
+    // =========================================================================
+    //  Manifeste
+    // =========================================================================
 
     fn send_manifest(&self) -> io::Result<()> {
-        let payload = {
-            let g = self.shared.lock().unwrap();
+        let (payload, n) = {
+            let l = lock(&self.local);
             let mut s = String::new();
-            for (rel, st) in &g.local {
-                s.push_str(&format!("{}\t{}\t{}\t{}\n", st.hash, st.mtime, st.size, rel));
+            for (rel, st) in l.iter() {
+                s.push_str(&format!(
+                    "{}\t{}\t{}\t{}\n",
+                    st.hash, st.mtime, st.size, rel
+                ));
             }
-            s.into_bytes()
+            (s.into_bytes(), l.len())
         };
         let h = Header {
             op: OP_FILE,
@@ -144,144 +424,330 @@ impl Engine {
             hash: 0,
             base: BASE_UNKNOWN,
         };
-        session::send_frame(&self.writer, &h, &mut &payload[..])?;
-        log(format_args!("hub: manifeste envoye ({} octets)", payload.len()));
+        self.session.send(&h, &mut &payload[..])?;
+        crate::log!("manifeste envoye ({n} entrees, {} octets)", payload.len());
         Ok(())
     }
 
-    // --- boucle recepteur --------------------------------------------------
+    fn handle_manifest(self: &Arc<Self>, payload: &[u8]) {
+        let peer = parse_manifest(payload);
+        crate::log!(
+            "manifeste du pair recu ({} entrees), reconciliation...",
+            peer.len()
+        );
+        let async_mode = !self.session.interactive();
+        let local: HashMap<String, State> = lock(&self.local).clone();
 
-    fn receiver_loop(&self, mut reader: BufReader<TcpStream>) -> io::Result<()> {
-        loop {
-            let h = match frame::read_header(&mut reader) {
-                Ok(h) => h,
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    log(format_args!("hub: flux termine (fin de session)"));
-                    return Ok(());
-                }
-                Err(e) => return Err(e),
-            };
-            match h.op {
-                OP_FILE if h.rel_path == MANIFEST_PATH => {
-                    let mut buf = Vec::new();
-                    frame::copy_content(&mut reader, Some(&mut buf), h.content_len(), &h.rel_path)?;
-                    self.handle_manifest(&buf);
-                }
-                OP_FILE => self.handle_incoming_file(&mut reader, &h)?,
-                OP_DELETE => {
-                    frame::copy_content(&mut reader, None, h.content_len(), &h.rel_path)?;
-                    self.handle_incoming_delete(&h);
-                }
-                other => {
-                    // OP_STATUS / OP_PING / OP_RESOLVED / OP_RESOLVED_ACK / inconnu :
-                    // draine le contenu pour ne pas desynchroniser le flux.
-                    frame::copy_content(&mut reader, None, h.content_len(), &h.rel_path)?;
-                    log(format_args!(
-                        "hub: cadre op={other} path=\"{}\" draine (non traite)",
-                        h.rel_path
-                    ));
+        // fichiers que le PAIR va nous pousser (compteur "restants")
+        let mut incoming: i64 = 0;
+        for (rel, their) in &peer {
+            if self.excluded(rel) {
+                continue;
+            }
+            match local.get(rel) {
+                None => incoming += 1,
+                Some(mine) if mine.hash == their.hash => {}
+                Some(mine) => {
+                    if their.mtime > mine.mtime
+                        || (their.mtime == mine.mtime && their.hash > mine.hash)
+                    {
+                        incoming += 1;
+                    }
                 }
             }
         }
-    }
 
-    // --- reconciliation ----------------------------------------------------
-
-    fn handle_manifest(&self, payload: &[u8]) {
-        let peer = parse_manifest(payload);
-        log(format_args!(
-            "hub: manifeste du pair ({} entrees), reconciliation...",
-            peer.len()
-        ));
-
-        let (to_push, to_delete) = {
-            let g = self.shared.lock().unwrap();
-            let mut to_push: Vec<(String, i64)> = Vec::new();
-            // a) fichiers a pousser : le pair ne les a pas, ou nous sommes plus recents.
-            for (rel, mine) in &g.local {
-                if self.excluded(rel) {
-                    continue;
-                }
-                let push = match peer.get(rel) {
-                    None => true,
-                    Some(their) if their.hash == mine.hash => false,
-                    Some(their) if mine.mtime > their.mtime => true,
-                    Some(their) if mine.mtime == their.mtime => mine.hash > their.hash,
-                    Some(_) => false,
-                };
-                if push {
-                    let base = peer.get(rel).map(|t| t.hash).unwrap_or(BASE_ABSENT);
-                    to_push.push((rel.clone(), base));
-                }
+        // a) nos fichiers a pousser ; base = l'etat EXACT du pair lu dans son manifeste
+        let undecided = conflicts::pending_paths(&self.root_name);
+        let template = syncignore::template_hash();
+        let mut to_push: Vec<(String, i64)> = Vec::new();
+        for (rel, mine) in &local {
+            if undecided.contains(rel) {
+                continue;
             }
-            // b) suppressions hors-ligne : dans l'index, absent du disque, et le pair
-            //    a encore la version de reference (il ne l'a pas modifiee).
-            let mut to_delete: Vec<(String, i64)> = Vec::new();
-            for (rel, ref_state) in g.index.iter() {
-                if g.local.contains_key(rel) || self.excluded(rel) {
-                    continue;
-                }
-                match peer.get(rel) {
-                    None => {}
-                    Some(their) if their.hash == ref_state.hash => {
-                        to_delete.push((rel.clone(), their.hash));
+            let their = peer.get(rel);
+            let mut push = match their {
+                None => true,
+                Some(t) if t.hash == mine.hash => false,
+                Some(t) if mine.mtime > t.mtime => true,
+                Some(t) if mine.mtime == t.mtime => mine.hash > t.hash,
+                Some(_) => false,
+            };
+            // asynchrone : ce que l'index dit deja envoye arrivera (flux fiable)
+            if push && async_mode && their.is_some() {
+                if let Some(r) = lock(&self.index).get(rel) {
+                    if r.hash == mine.hash {
+                        push = false;
                     }
-                    Some(_) => log(format_args!(
-                        "hub: [CONFLIT] {rel} supprime ici mais modifie chez le pair -> conserve"
-                    )),
                 }
             }
-            (to_push, to_delete)
-        };
+            // .syncignore : le modele ne l'emporte jamais sur des regles ecrites
+            if rel == IGNORE_REL {
+                if let Some(t) = their {
+                    if t.hash != mine.hash {
+                        if mine.hash == template {
+                            push = false;
+                        } else if t.hash == template {
+                            push = true;
+                        }
+                    }
+                }
+            }
+            if push {
+                to_push.push((rel.clone(), their.map(|t| t.hash).unwrap_or(BASE_ABSENT)));
+            }
+        }
+        if async_mode {
+            incoming = 0;
+        }
+        status::set_remaining(&self.root_name, to_push.len() as i64 + incoming);
+        status::recompute(&self.root_name, true);
 
-        // Les envois partent d'un AUTRE thread : le recepteur doit continuer de lire,
-        // sinon deux pairs qui poussent beaucoup remplissent les tampons TCP l'un de
-        // l'autre sans plus jamais lire (blocage definitif).
-        let eng = self.clone_ctx();
-        thread::spawn(move || eng.push_reconciled(to_push, to_delete));
+        // b) suppressions hors-ligne
+        let mut to_delete: Vec<(String, i64)> = Vec::new();
+        {
+            let mut idx = lock(&self.index);
+            for rel in idx.keys() {
+                if local.contains_key(&rel) {
+                    continue;
+                }
+                if self.excluded(&rel) {
+                    idx.remove(&rel);
+                    continue;
+                }
+                let Some(their) = peer.get(&rel) else {
+                    continue;
+                };
+                let ref_hash = idx.get(&rel).map(|s| s.hash).unwrap_or(BASE_ABSENT);
+                if their.hash == ref_hash {
+                    to_delete.push((rel, their.hash));
+                } else {
+                    crate::log!(
+                        "[CONFLIT] {rel} supprime ici mais modifie chez le pair -> conserve"
+                    );
+                }
+            }
+        }
+
+        // envois depuis un AUTRE thread : le recepteur doit continuer de lire
+        let me = Arc::clone(self);
+        let previous = lock(&self.reconciler).take();
+        let expected = incoming;
+        let t = thread::Builder::new()
+            .name("cotp-reconcile".into())
+            .spawn(move || {
+                if let Some(p) = previous {
+                    let _ = p.join();
+                }
+                me.push_reconciled(to_push, to_delete, expected);
+            });
+        if let Ok(t) = t {
+            *lock(&self.reconciler) = Some(t);
+        }
     }
 
-    fn push_reconciled(&self, to_push: Vec<(String, i64)>, to_delete: Vec<(String, i64)>) {
-        let mut pushed = 0;
-        let mut deleted = 0;
+    fn push_reconciled(
+        &self,
+        to_push: Vec<(String, i64)>,
+        to_delete: Vec<(String, i64)>,
+        incoming: i64,
+    ) {
+        let (mut pushed, mut deleted) = (0, 0);
         for (rel, base) in &to_push {
+            if !self.running() {
+                return;
+            }
             match self.send_local_file(rel, *base) {
                 Ok(true) => pushed += 1,
-                Ok(false) => {} // disparu entre-temps
+                Ok(false) => status::dec_remaining(&self.root_name),
                 Err(e) => {
-                    log(format_args!("hub: reconciliation interrompue ({e})"));
+                    if self.running() {
+                        crate::log!("reconciliation interrompue apres {pushed} envoi(s) ({e})");
+                    }
                     return;
                 }
             }
         }
         for (rel, base) in &to_delete {
-            {
-                let g = self.shared.lock().unwrap();
-                if g.local.contains_key(rel) || self.dir.join(rel).exists() {
-                    continue; // reapparu ou recu entre-temps : plus une suppression
-                }
+            if !self.running() {
+                return;
+            }
+            if lock(&self.local).contains_key(rel) || self.dir.join(rel).exists() {
+                continue; // reapparu ou recu entre-temps
             }
             if self.send_delete(rel, *base).is_err() {
                 return;
             }
-            let mut g = self.shared.lock().unwrap();
-            g.index.remove(rel);
+            lock(&self.index).remove(rel);
             deleted += 1;
         }
-        {
-            let mut g = self.shared.lock().unwrap();
-            g.index.save();
-        }
-        log(format_args!(
-            "hub: reconciliation: {pushed} pousse(s), {deleted} suppression(s)"
-        ));
+        lock(&self.index).save();
+        crate::log!("reconciliation: {pushed} pousse(s), {deleted} suppression(s)");
+        status::log(
+            &self.root_name,
+            &format!("reconcilie: {pushed} envoye(s), {incoming} a recevoir"),
+        );
     }
 
-    // --- envoi d'un fichier local -----------------------------------------
+    // =========================================================================
+    //  Envoi live (watcher)
+    // =========================================================================
 
-    /// Envoie `rel` au pair avec la base donnee, met a jour index + local.
-    /// Rend `false` si le fichier n'existe plus. Ne tient AUCUN verrou pendant
-    /// le streaming (seulement de brefs verrous avant et apres).
+    fn purge_suppress(&self) {
+        let now = util::now_millis();
+        lock(&self.suppress_upsert).retain(|_, v| now - v.1 <= SUPPRESS_TTL_MS);
+        lock(&self.suppress_delete).retain(|_, v| now - *v <= SUPPRESS_TTL_MS);
+    }
+
+    fn on_local_event(&self, ev: watcher::Event) {
+        if !self.running() || self.excluded(&ev.rel) {
+            return;
+        }
+        if let Err(e) = self.local_event(&ev) {
+            crate::log!("envoi live {}: {e}", ev.rel);
+        }
+    }
+
+    fn local_event(&self, ev: &watcher::Event) -> io::Result<()> {
+        self.purge_suppress();
+        if ev.kind == Kind::Delete {
+            if lock(&self.suppress_delete).remove(&ev.rel).is_some() {
+                return Ok(()); // notre propre suppression
+            }
+            let known = lock(&self.index).get(&ev.rel);
+            if let Some(k) = known {
+                if ev.abs.exists() {
+                    return Ok(()); // recree entre-temps : l'evenement de creation suivra
+                }
+                self.send_delete(&ev.rel, k.hash)?;
+                lock(&self.index).remove(&ev.rel);
+                lock(&self.local).remove(&ev.rel);
+                lock(&self.index).save();
+            } else if !ev.abs.exists() {
+                // dossier supprime d'un coup : tout ce que l'index connait dessous
+                let prefix = format!("{}/", ev.rel);
+                let keys = lock(&self.index).keys();
+                let mut sent = false;
+                for rel in keys {
+                    if !rel.starts_with(&prefix)
+                        || self.excluded(&rel)
+                        || self.dir.join(&rel).exists()
+                    {
+                        continue;
+                    }
+                    if lock(&self.suppress_delete).remove(&rel).is_some() {
+                        continue;
+                    }
+                    let Some(st) = lock(&self.index).get(&rel) else {
+                        continue;
+                    };
+                    self.send_delete(&rel, st.hash)?;
+                    lock(&self.index).remove(&rel);
+                    lock(&self.local).remove(&rel);
+                    sent = true;
+                }
+                if sent {
+                    lock(&self.index).save();
+                }
+            }
+            return Ok(());
+        }
+        // UPSERT
+        if !ev.abs.is_file() {
+            return Ok(());
+        }
+        let hash = index::hash_file(&ev.abs)?;
+        {
+            let mut sup = lock(&self.suppress_upsert);
+            if sup.get(&ev.rel).map(|s| s.0 == hash).unwrap_or(false) {
+                sup.remove(&ev.rel);
+                return Ok(()); // notre propre ecriture
+            }
+        }
+        if lock(&self.index)
+            .get(&ev.rel)
+            .map(|r| r.hash == hash)
+            .unwrap_or(false)
+        {
+            return Ok(()); // aucun vrai changement
+        }
+        if ev.rel == IGNORE_REL {
+            self.ignore.reload(); // regles modifiees ici : appliquees tout de suite, puis envoyees au pair
+            crate::log!("syncignore modifie sur ce poste, regles rechargees");
+        }
+        self.send_counted(&ev.rel, None)
+    }
+
+    // =========================================================================
+    //  Rescan de securite (evenements perdus par le systeme)
+    // =========================================================================
+
+    /// Compare le disque a l'index et emet ce qui a change.
+    fn rescan(&self) {
+        crate::log!(
+            "{}: rescan apres perte d'evenements de surveillance",
+            self.role
+        );
+        let now = self.scan_local();
+        let mut changed = 0;
+        for (rel, st) in &now {
+            let same = lock(&self.index)
+                .get(rel)
+                .map(|r| r.hash == st.hash)
+                .unwrap_or(false);
+            if !same && self.send_counted(rel, None).is_ok() {
+                changed += 1;
+            }
+        }
+        if !now.is_empty() {
+            for rel in lock(&self.index).keys() {
+                if !now.contains_key(&rel) && !self.excluded(&rel) && !self.dir.join(&rel).exists()
+                {
+                    let base = lock(&self.index)
+                        .get(&rel)
+                        .map(|s| s.hash)
+                        .unwrap_or(BASE_ABSENT);
+                    if self.send_delete(&rel, base).is_ok() {
+                        lock(&self.index).remove(&rel);
+                        lock(&self.local).remove(&rel);
+                        changed += 1;
+                    }
+                }
+            }
+        }
+        if changed > 0 {
+            lock(&self.index).save();
+            crate::log!("{}: rescan : {changed} changement(s) envoye(s)", self.role);
+        }
+    }
+
+    // =========================================================================
+    //  Envois
+    // =========================================================================
+
+    /// Envoi d'un fichier qui n'etait pas compte dans "restants".
+    fn send_counted(&self, rel: &str, base: Option<i64>) -> io::Result<()> {
+        status::add_remaining(&self.root_name, 1);
+        let base = base.unwrap_or_else(|| {
+            lock(&self.index)
+                .get(rel)
+                .map(|r| r.hash)
+                .unwrap_or(BASE_ABSENT)
+        });
+        match self.send_local_file(rel, base) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                status::dec_remaining(&self.root_name);
+                Ok(())
+            }
+            Err(e) => {
+                status::dec_remaining(&self.root_name);
+                Err(e)
+            }
+        }
+    }
+
+    /// Rend vrai si le fichier a ete envoye, faux s'il n'existe plus.
     fn send_local_file(&self, rel: &str, base: i64) -> io::Result<bool> {
         let abs = self.dir.join(rel);
         let meta = match fs::metadata(&abs) {
@@ -289,8 +755,17 @@ impl Engine {
             _ => return Ok(false),
         };
         let size = meta.len() as i64;
-        let mtime = system_millis(meta.modified().ok());
+        let mtime = util::system_millis(meta.modified().ok());
+        // empreinte bornee a la taille reellement envoyee (journal qui grossit)
         let hash = index::hash_prefix(&abs, size)?;
+        let own = lock(&self.memo).mine(rel);
+        let choice = own.as_ref().map(|o| o.kept == hash).unwrap_or(false);
+        if own.is_some() && !choice {
+            lock(&self.memo).drop_mine(rel);
+        }
+        if let (true, Some(o)) = (choice, own.as_ref()) {
+            self.send_mark(OP_RESOLVED, rel, hash, o.discarded)?;
+        }
         let h = Header {
             op: OP_FILE,
             rel_path: rel.to_string(),
@@ -300,12 +775,27 @@ impl Engine {
             base,
         };
         let mut f = File::open(&abs)?;
-        session::send_frame(&self.writer, &h, &mut f)?;
+        self.session.send(&h, &mut f)?;
+        if choice {
+            lock(&self.memo).sent(rel);
+        }
         let st = State::new(hash, mtime, size);
-        let mut g = self.shared.lock().unwrap();
-        g.index.put(rel, st);
-        g.local.insert(rel.to_string(), st);
+        lock(&self.index).put(rel, st);
+        lock(&self.local).insert(rel.to_string(), st);
+        status::dec_remaining(&self.root_name);
         Ok(true)
+    }
+
+    fn send_mark(&self, op: u8, rel: &str, hash: i64, base: i64) -> io::Result<()> {
+        let h = Header {
+            op,
+            rel_path: rel.to_string(),
+            size: 0,
+            mod_time: 0,
+            hash,
+            base,
+        };
+        session::send_control(&*self.session, &h)
     }
 
     fn send_delete(&self, rel: &str, base: i64) -> io::Result<()> {
@@ -313,245 +803,660 @@ impl Engine {
             op: OP_DELETE,
             rel_path: rel.to_string(),
             size: 0,
-            mod_time: now_millis(),
+            mod_time: util::now_millis(),
             hash: 0,
             base,
         };
-        session::send_control(&self.writer, &h)
+        session::send_control(&*self.session, &h)
     }
 
-    // --- application d'un fichier entrant ----------------------------------
+    // =========================================================================
+    //  Resolution d'un conflit (API locale)
+    // =========================================================================
 
-    fn handle_incoming_file(&self, reader: &mut BufReader<TcpStream>, m: &Header) -> io::Result<()> {
-        // Toujours consommer le contenu dans un fichier temporaire (le flux reste
-        // synchronise meme si on decide ensuite de ne pas l'appliquer).
-        let tmp = self.tmp_dir.join(unique_name());
-        {
-            let mut out = File::create(&tmp)?;
-            frame::copy_content(reader, Some(&mut out), m.content_len(), &m.rel_path)?;
-            if m.mod_time > 0 {
-                let _ = out.set_modified(UNIX_EPOCH + Duration::from_millis(m.mod_time as u64));
+    /// Applique le choix de l'utilisateur puis l'envoie au pair. None = moteur arrete.
+    pub fn resolve(&self, items: &[Item], mine: bool) -> Option<BTreeMap<String, String>> {
+        let ko = {
+            let g = lock(&self.gate);
+            if g.stopped {
+                return None;
             }
-            out.flush()?;
+            let mut idx = lock(&self.index);
+            let mut memo = lock(&self.memo);
+            let sup = &self.suppress_upsert;
+            conflicts::choose(
+                &self.dir,
+                &mut idx,
+                &mut memo,
+                items,
+                mine,
+                &mut |rel, hash| {
+                    lock(sup).insert(rel.to_string(), (hash, util::now_millis()));
+                },
+            )
+        };
+        let mut done = 0;
+        let mut cut = false;
+        for it in items {
+            if ko.contains_key(&it.copy) {
+                continue;
+            }
+            done += 1;
+            crate::log!(
+                "[CONFLIT] {} : resolu, {} (copie {})",
+                it.path,
+                if mine {
+                    "ma version est gardee"
+                } else {
+                    "la version de l'autre poste est gardee"
+                },
+                it.copy
+            );
+            if cut {
+                continue;
+            }
+            if let Err(e) = self.announce(&it.path) {
+                cut = true;
+                crate::log!("conflits: envoi du choix differe a la prochaine session ({e})");
+            }
         }
+        if done > 0 {
+            status::log(&self.root_name, &format!("{done} conflit(s) resolu(s)"));
+        }
+        lock(&self.memo).save();
+        Some(ko)
+    }
 
-        // Chemin local sur : refuse toute sortie de la racine.
-        let target = match relpath::resolve_under(&self.dir, &m.rel_path) {
-            Ok(p) => p,
-            Err(why) => {
-                let _ = fs::remove_file(&tmp);
-                log(format_args!("hub: cadre refuse ({why})"));
+    /// Envoie au pair le choix note pour ce fichier : marque + fichier, ou marque + suppression.
+    fn announce(&self, rel: &str) -> io::Result<()> {
+        let Some(own) = lock(&self.memo).mine(rel) else {
+            return Ok(());
+        };
+        let abs = self.dir.join(rel);
+        if own.kept == BASE_ABSENT {
+            if abs.exists() {
+                lock(&self.memo).drop_mine(rel);
                 return Ok(());
             }
-        };
-        if self.excluded(&m.rel_path) {
-            let _ = fs::remove_file(&tmp);
+            self.send_mark(OP_RESOLVED, rel, BASE_ABSENT, own.discarded)?;
+            self.send_delete(rel, own.base)?;
+            lock(&self.memo).sent(rel);
+            lock(&self.index).remove(rel);
+            lock(&self.local).remove(rel);
             return Ok(());
         }
+        if !abs.is_file() {
+            lock(&self.memo).drop_mine(rel);
+            return Ok(());
+        }
+        self.send_counted(rel, Some(own.base))
+    }
 
-        // Decision + ecritures rapides sous le verrou ; repush eventuel hors verrou.
-        let post = {
-            let mut g = self.shared.lock().unwrap();
-            self.apply_incoming(&mut g, m, &tmp, &target)
-        };
-        if let Post::Repush(rel, base) = post {
-            self.send_local_file(&rel, base)?;
+    /// Debut de session : envoie les choix faits sans session, ou jamais partis.
+    fn flush_resolutions(&self) -> io::Result<()> {
+        let mut n = 0;
+        let paths = lock(&self.memo).mine_paths();
+        for rel in paths {
+            let Some(own) = lock(&self.memo).mine(&rel) else {
+                continue;
+            };
+            if own.sent {
+                continue;
+            }
+            let here = lock(&self.local).get(&rel).copied();
+            let still = if own.kept == BASE_ABSENT {
+                !self.dir.join(&rel).exists()
+            } else {
+                here.map(|h| h.hash == own.kept).unwrap_or(false)
+            };
+            if !still || self.excluded(&rel) {
+                lock(&self.memo).drop_mine(&rel);
+                continue;
+            }
+            self.announce(&rel)?;
+            n += 1;
+        }
+        lock(&self.memo).save();
+        if n > 0 {
+            lock(&self.index).save();
+            crate::log!("conflits: {n} choix fait(s) hors session envoye(s) au pair");
         }
         Ok(())
     }
 
-    /// Decide du sort d'un fichier recu (deja ecrit dans `tmp`). Tient le verrou.
-    fn apply_incoming(&self, g: &mut Shared, m: &Header, tmp: &Path, target: &Path) -> Post {
-        let rel = &m.rel_path;
-        let local_hash = if is_regular_file(target) {
-            index::hash_file(target).ok()
+    /// Retire les copies en attente devenues sans objet (contenu identique, ou
+    /// version que l'utilisateur vient d'ecarter sur l'autre poste).
+    fn drop_settled_copies(&self, rel: &str, file_hash: i64, discarded_by_peer: Option<i64>) {
+        for c in conflicts::copies_of(&self.root_name, rel) {
+            let p = self.dir.join(&c);
+            if !p.is_file() {
+                continue;
+            }
+            let Ok(h) = index::hash_file(&p) else {
+                continue;
+            };
+            let same = h == file_hash;
+            if !same && discarded_by_peer != Some(h) {
+                continue;
+            }
+            match fs::remove_file(&p) {
+                Ok(()) => {
+                    crate::log!(
+                        "[CONFLIT] {rel} : regle depuis l'autre poste, copie {c} retiree ({})",
+                        if same {
+                            "contenu identique au fichier"
+                        } else {
+                            "version ecartee par l'utilisateur sur l'autre poste"
+                        }
+                    );
+                    self.append_conflict_log(&format!(
+                        "{}\t{rel}\t(regle depuis l'autre poste, copie retiree) {c}",
+                        util::stamp(util::now_millis() / 1000)
+                    ));
+                }
+                Err(e) => crate::log!("conflits: copie {c} non retiree ({e})"),
+            }
+        }
+    }
+
+    fn already_kept(&self, rel: &str, hash: i64) -> bool {
+        conflicts::copies_of(&self.root_name, rel).iter().any(|c| {
+            let p = self.dir.join(c);
+            p.is_file() && index::hash_file(&p).map(|h| h == hash).unwrap_or(false)
+        })
+    }
+
+    // =========================================================================
+    //  Recepteur
+    // =========================================================================
+
+    fn receiver_loop(self: Arc<Self>) {
+        if let Err(e) = self.receive() {
+            if self.running() {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    crate::log!("{}: flux termine (fin de session)", self.role);
+                } else {
+                    crate::log!("{}: flux termine ({e})", self.role);
+                }
+            }
+        }
+        self.running.store(false, Ordering::SeqCst);
+    }
+
+    fn receive(self: &Arc<Self>) -> io::Result<()> {
+        while self.running() {
+            let m = self.session.recv_header()?;
+            match m.op {
+                OP_FILE if m.rel_path == MANIFEST_PATH => {
+                    let mut buf = Vec::new();
+                    self.session.copy_content(&m, Some(&mut buf))?;
+                    self.handle_manifest(&buf);
+                }
+                OP_MANIFEST => {
+                    let mut buf = Vec::new();
+                    self.session.copy_content(&m, Some(&mut buf))?;
+                    self.handle_manifest(&buf);
+                }
+                OP_FILE => self.handle_incoming_file(&m)?,
+                OP_DELETE => {
+                    self.session.copy_content(&m, None)?;
+                    self.handle_incoming_delete(&m);
+                }
+                OP_STATUS => {
+                    let mut buf = Vec::new();
+                    self.session.copy_content(&m, Some(&mut buf))?;
+                    status::peer_report(
+                        &String::from_utf8_lossy(&buf),
+                        &m.rel_path,
+                        &self.session.channel(),
+                    );
+                }
+                OP_RESOLVED => {
+                    self.session.copy_content(&m, None)?;
+                    let mut memo = lock(&self.memo);
+                    memo.put_peer(&m.rel_path, m.hash, m.base);
+                    memo.save();
+                }
+                OP_RESOLVED_ACK => {
+                    self.session.copy_content(&m, None)?;
+                    lock(&self.memo).ack(&m.rel_path, m.hash);
+                }
+                OP_PING => self.session.copy_content(&m, None)?,
+                _ => self.session.copy_content(&m, None)?, // op inconnue : on draine
+            }
+        }
+        Ok(())
+    }
+
+    // =========================================================================
+    //  Application d'un fichier entrant + conflits
+    // =========================================================================
+
+    fn handle_incoming_file(&self, m: &Header) -> io::Result<()> {
+        let rel = m.rel_path.clone();
+        // toujours consommer le contenu dans un fichier temporaire
+        let tmp = self.tmp_dir.join(format!(
+            "{}-{:016x}",
+            util::now_millis(),
+            util::random_u64()
+        ));
+        {
+            let mut out = File::create(&tmp)?;
+            if let Err(e) = self
+                .session
+                .copy_content(m, Some(&mut out))
+                .and_then(|_| out.flush())
+            {
+                drop(out);
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+        util::set_mtime(&tmp, m.mod_time);
+        status::dec_remaining(&self.root_name);
+
+        if self.excluded(&rel) {
+            let _ = fs::remove_file(&tmp);
+            return Ok(());
+        }
+        let Some(target) = self.target(&rel) else {
+            let _ = fs::remove_file(&tmp);
+            crate::log!("{}: cadre refuse (chemin invalide) : {rel:?}", self.role);
+            return Ok(());
+        };
+
+        let mut repush: Option<(String, i64)> = None;
+        {
+            let mut g = lock(&self.gate);
+            self.drop_pending(&mut g, &rel);
+            let mark = lock(&self.memo).take_peer(&rel);
+            let choice = mark.filter(|p| p.kept == m.hash);
+            match self.apply_incoming(m, &tmp, &target, &rel, choice, &mut repush) {
+                Ok(()) => {
+                    if choice.is_some() {
+                        self.send_mark(OP_RESOLVED_ACK, &rel, m.hash, 0)?;
+                    }
+                }
+                Err(ApplyErr::Busy(e)) => {
+                    g.pending.insert(
+                        rel.clone(),
+                        Pending {
+                            m: m.clone(),
+                            tmp: tmp.clone(),
+                            choice,
+                        },
+                    );
+                    crate::log!("{}: {rel} occupe, mise a jour en attente ({e})", self.role);
+                    status::log(
+                        &self.root_name,
+                        &format!("en attente (fichier occupe): {rel}"),
+                    );
+                }
+                Err(ApplyErr::Io(e)) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+        }
+        if let Some((r, base)) = repush {
+            self.send_local_file(&r, base)?;
+            lock(&self.index).save();
+        }
+        Ok(())
+    }
+
+    fn drop_pending(&self, g: &mut Gate, rel: &str) {
+        if let Some(p) = g.pending.remove(rel) {
+            let _ = fs::remove_file(&p.tmp);
+        }
+    }
+
+    /// Repose les fichiers en attente dont la cible s'est liberee.
+    fn retry_pending(&self) {
+        let keys: Vec<String> = lock(&self.gate).pending.keys().cloned().collect();
+        for rel in keys {
+            let mut repush = None;
+            {
+                let mut g = lock(&self.gate);
+                let Some(p) = g.pending.get(&rel) else {
+                    continue;
+                };
+                let (m, tmp, choice) = (p.m.clone(), p.tmp.clone(), p.choice);
+                let Some(target) = self.target(&rel) else {
+                    self.drop_pending(&mut g, &rel);
+                    continue;
+                };
+                match self.apply_incoming(&m, &tmp, &target, &rel, choice, &mut repush) {
+                    Ok(()) => {
+                        g.pending.remove(&rel);
+                        if choice.is_some() {
+                            let _ = self.send_mark(OP_RESOLVED_ACK, &rel, m.hash, 0);
+                        }
+                        crate::log!("{}: {rel} enfin applique (fichier libere)", self.role);
+                        status::log(
+                            &self.root_name,
+                            &format!("applique apres liberation: {rel}"),
+                        );
+                    }
+                    Err(ApplyErr::Busy(_)) => {}
+                    Err(ApplyErr::Io(e)) => {
+                        crate::log!("{}: {rel} toujours non applique ({e})", self.role)
+                    }
+                }
+            }
+            if let Some((r, base)) = repush {
+                let _ = self.send_local_file(&r, base);
+            }
+        }
+    }
+
+    /// Decide du sort d'un fichier recu (deja ecrit dans tmp). Sous le verrou gate.
+    /// Un renvoi de notre version (maitre, plus recent, .syncignore) est rendu dans `repush`.
+    fn apply_incoming(
+        &self,
+        m: &Header,
+        tmp: &Path,
+        target: &Path,
+        rel: &str,
+        choice: Option<Peer>,
+        repush: &mut Option<(String, i64)>,
+    ) -> Result<(), ApplyErr> {
+        let local_hash = if target.is_file() {
+            Some(index::hash_file(target)?)
         } else {
             None
         };
 
-        // Cas convergent / echo : le pair a deja le meme contenu que nous.
+        // cas convergent / echo
         if local_hash == Some(m.hash) {
             let _ = fs::remove_file(tmp);
-            g.index.put(rel, State::new(m.hash, m.mod_time, m.size));
-            return Post::Nothing;
+            lock(&self.index).put(rel, State::new(m.hash, m.mod_time, m.size));
+            lock(&self.memo).drop_mine(rel);
+            self.drop_settled_copies(rel, m.hash, choice.map(|c| c.discarded));
+            return Ok(());
         }
 
-        let ref_state = g.index.get(rel);
+        if self.policy == ConflictPolicy::KeepBoth && rel != IGNORE_REL {
+            if let Some(lh) = local_hash {
+                // le pair renvoie la version ecartee ici par un choix pas encore acquitte
+                let own = lock(&self.memo).mine(rel);
+                if own.map(|o| o.discarded == m.hash).unwrap_or(false) {
+                    lock(&self.memo).drop_mine(rel);
+                    crate::log!(
+                        "[CONFLIT] {rel} : l'autre poste renvoie la version ecartee ici -> conservee a cote, a trancher de nouveau"
+                    );
+                    self.keep_both(tmp, target, rel, m)?;
+                    lock(&self.index).save();
+                    return Ok(());
+                }
+                // choix explicite du pair et notre fichier est la version qu'il ecarte
+                if let Some(c) = choice {
+                    if lh == m.base || lh == c.discarded {
+                        crate::log!("[CONFLIT] {rel} : choix fait sur l'autre poste, applique ici");
+                        self.apply_tmp(tmp, target, rel, m.hash)?;
+                        lock(&self.index).put(rel, State::new(m.hash, m.mod_time, m.size));
+                        lock(&self.memo).drop_mine(rel);
+                        self.drop_settled_copies(rel, m.hash, Some(c.discarded));
+                        lock(&self.index).save();
+                        return Ok(());
+                    }
+                }
+                // une decision est en attente ici pour ce fichier : rien ne l'ecrase
+                if !conflicts::copies_of(&self.root_name, rel).is_empty() {
+                    if self.already_kept(rel, m.hash) {
+                        let _ = fs::remove_file(tmp);
+                        return Ok(());
+                    }
+                    self.keep_both(tmp, target, rel, m)?;
+                    lock(&self.index).save();
+                    return Ok(());
+                }
+            }
+        }
+        lock(&self.memo).drop_mine(rel);
+
+        // .syncignore : le modele ne remplace jamais des regles ecrites
+        if rel == IGNORE_REL {
+            if let Some(lh) = local_hash {
+                let template = syncignore::template_hash();
+                if lh == template {
+                    self.apply_tmp(tmp, target, rel, m.hash)?;
+                    lock(&self.index).put(rel, State::new(m.hash, m.mod_time, m.size));
+                    lock(&self.index).save();
+                    return Ok(());
+                }
+                if m.hash == template {
+                    let _ = fs::remove_file(tmp);
+                    crate::log!("syncignore: le pair n'a que le modele par defaut -> nos regles sont conservees et renvoyees");
+                    *repush = Some((rel.to_string(), m.hash));
+                    return Ok(());
+                }
+            }
+        }
+
+        // ecraser sans conflit : local intact depuis la derniere synchro ET base connue
+        let ref_state = lock(&self.index).get(rel);
         let base_ok = m.base == BASE_UNKNOWN || local_hash == Some(m.base);
         let local_untouched = local_hash.is_none()
-            || ref_state.map(|r| Some(r.hash) == local_hash).unwrap_or(false) && base_ok;
+            || (ref_state
+                .map(|r| Some(r.hash) == local_hash)
+                .unwrap_or(false)
+                && base_ok);
 
         if local_untouched {
-            // Cas normal : le pair a change, nous n'avons pas touche -> on applique.
-            if let Err(e) = self.apply_tmp(tmp, target) {
-                log(format_args!("hub: {rel} non applique ({e})"));
-                let _ = fs::remove_file(tmp);
-                return Post::Nothing;
-            }
-            g.index.put(rel, State::new(m.hash, m.mod_time, m.size));
-            g.local.insert(rel.clone(), State::new(m.hash, 0, 0));
-            return Post::Nothing;
+            self.apply_tmp(tmp, target, rel, m.hash)?;
+            lock(&self.index).put(rel, State::new(m.hash, m.mod_time, m.size));
+            self.drop_settled_copies(rel, m.hash, choice.map(|c| c.discarded));
+            return Ok(());
         }
 
-        // VRAI CONFLIT : divergence des deux cotes.
+        // .syncignore : jamais de copie de conflit, le maitre tranche
+        if rel == IGNORE_REL {
+            if self.is_master {
+                let _ = fs::remove_file(tmp);
+                *repush = Some((rel.to_string(), m.hash));
+            } else {
+                self.apply_tmp(tmp, target, rel, m.hash)?;
+                lock(&self.index).put(rel, State::new(m.hash, m.mod_time, m.size));
+            }
+            lock(&self.index).save();
+            return Ok(());
+        }
+
+        // VRAI CONFLIT
         match self.policy {
             ConflictPolicy::MasterWins => {
                 if self.is_master {
                     let _ = fs::remove_file(tmp);
-                    log(format_args!("hub: [CONFLIT] {rel} : maitre, local conserve et repousse"));
-                    Post::Repush(rel.clone(), m.hash)
+                    crate::log!("[CONFLIT] {rel} : maitre, on conserve le local et on repousse");
+                    *repush = Some((rel.to_string(), m.hash));
                 } else {
-                    self.force_apply(g, m, tmp, target);
-                    Post::Nothing
+                    crate::log!("[CONFLIT] {rel} : esclave, on applique la version du maitre");
+                    self.apply_tmp(tmp, target, rel, m.hash)?;
+                    lock(&self.index).put(rel, State::new(m.hash, m.mod_time, m.size));
                 }
             }
             ConflictPolicy::NewerWins => {
-                let local_mtime = fs::metadata(target)
-                    .and_then(|md| md.modified())
-                    .ok()
-                    .map(|t| system_millis(Some(t)))
-                    .unwrap_or(i64::MIN);
+                let local_mtime = if target.is_file() {
+                    util::mtime_millis(target)
+                } else {
+                    i64::MIN
+                };
                 if m.mod_time > local_mtime {
-                    log(format_args!("hub: [CONFLIT] {rel} : entrante plus recente -> appliquee"));
-                    self.force_apply(g, m, tmp, target);
-                    Post::Nothing
+                    crate::log!("[CONFLIT] {rel} : version entrante plus recente -> appliquee");
+                    self.apply_tmp(tmp, target, rel, m.hash)?;
+                    lock(&self.index).put(rel, State::new(m.hash, m.mod_time, m.size));
                 } else {
                     let _ = fs::remove_file(tmp);
-                    log(format_args!("hub: [CONFLIT] {rel} : locale plus recente -> conservee et repoussee"));
-                    Post::Repush(rel.clone(), m.hash)
+                    crate::log!(
+                        "[CONFLIT] {rel} : version locale plus recente -> conservee et repoussee"
+                    );
+                    *repush = Some((rel.to_string(), m.hash));
                 }
             }
-            ConflictPolicy::KeepBoth => {
-                if let Err(e) = self.keep_both(g, tmp, target, m) {
-                    log(format_args!("hub: conflit {rel} : copie non ecrite ({e})"));
-                }
-                Post::Nothing
-            }
+            ConflictPolicy::KeepBoth => self.keep_both(tmp, target, rel, m)?,
         }
-    }
-
-    /// Applique le tmp et met a jour l'index (utilise par master/newer wins).
-    fn force_apply(&self, g: &mut Shared, m: &Header, tmp: &Path, target: &Path) {
-        if let Err(e) = self.apply_tmp(tmp, target) {
-            log(format_args!("hub: {} non applique ({e})", m.rel_path));
-            let _ = fs::remove_file(tmp);
-            return;
-        }
-        g.index.put(&m.rel_path, State::new(m.hash, m.mod_time, m.size));
-        g.local.insert(m.rel_path.clone(), State::new(m.hash, 0, 0));
-    }
-
-    /// Pose le contenu temporaire sur la cible de facon atomique.
-    fn apply_tmp(&self, tmp: &Path, target: &Path) -> io::Result<()> {
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // fs::rename est atomique sur le meme systeme de fichiers.
-        match fs::rename(tmp, target) {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                // Repli : volumes differents -> copie puis suppression du tmp.
-                fs::copy(tmp, target)?;
-                fs::remove_file(tmp)?;
-                Ok(())
-            }
-        }
-    }
-
-    /// KEEP_BOTH : on ne touche pas au local, on depose l'entrant a cote.
-    fn keep_both(&self, g: &mut Shared, tmp: &Path, target: &Path, m: &Header) -> io::Result<()> {
-        let rel = &m.rel_path;
-        // Nom libre : deux conflits sur le meme fichier la meme seconde ne s'ecrasent pas.
-        let mut stamp = now_secs();
-        let mut conflict_rel = format!("{rel}{COPY_TAG}{}", utc_stamp(stamp));
-        let mut conflict = self.dir.join(&conflict_rel);
-        let mut tries = 0;
-        while conflict.exists() && tries < 3600 {
-            stamp += 1;
-            conflict_rel = format!("{rel}{COPY_TAG}{}", utc_stamp(stamp));
-            conflict = self.dir.join(&conflict_rel);
-            tries += 1;
-        }
-        if let Some(parent) = conflict.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::rename(tmp, &conflict).or_else(|_| {
-            fs::copy(tmp, &conflict).and_then(|_| fs::remove_file(tmp))
-        })?;
-        // On fige l'index sur l'etat local courant pour ne pas re-signaler en boucle.
-        if is_regular_file(target) {
-            if let Ok(h) = index::hash_file(target) {
-                let mtime = fs::metadata(target)
-                    .and_then(|md| md.modified())
-                    .ok()
-                    .map(|t| system_millis(Some(t)))
-                    .unwrap_or(0);
-                let size = fs::metadata(target).map(|md| md.len() as i64).unwrap_or(0);
-                g.index.put(rel, State::new(h, mtime, size));
-            }
-        }
-        log(format_args!(
-            "hub: [CONFLIT] {rel} : divergence des deux cotes, entrant conserve sous {conflict_rel}"
-        ));
+        lock(&self.index).save();
         Ok(())
     }
 
-    // --- suppression entrante ---------------------------------------------
+    /// KEEP_BOTH : on ne touche pas au local, on depose l'entrant a cote.
+    fn keep_both(&self, tmp: &Path, target: &Path, rel: &str, m: &Header) -> Result<(), ApplyErr> {
+        let mut secs = util::now_millis() / 1000;
+        let mut conflict_rel = format!("{rel}{}{}", syncignore::COPY_TAG, util::stamp(secs));
+        let mut conflict = self.dir.join(&conflict_rel);
+        let mut i = 0;
+        while i < 3600 && fs::symlink_metadata(&conflict).is_ok() {
+            secs += 1;
+            conflict_rel = format!("{rel}{}{}", syncignore::COPY_TAG, util::stamp(secs));
+            conflict = self.dir.join(&conflict_rel);
+            i += 1;
+        }
+        if let Some(p) = conflict.parent() {
+            fs::create_dir_all(p)?;
+        }
+        lock(&self.suppress_upsert).insert(conflict_rel.clone(), (m.hash, util::now_millis()));
+        if fs::rename(tmp, &conflict).is_err() {
+            fs::copy(tmp, &conflict)?;
+            let _ = fs::remove_file(tmp);
+        }
+        util::set_mtime(&conflict, m.mod_time);
+        // on fige l'index sur l'etat local courant pour ne pas re-signaler en boucle
+        if target.is_file() {
+            let h = index::hash_file(target)?;
+            let md = fs::metadata(target)?;
+            lock(&self.index).put(
+                rel,
+                State::new(h, util::system_millis(md.modified().ok()), md.len() as i64),
+            );
+        }
+        crate::log!(
+            "[CONFLIT] {rel} : divergence des deux cotes, entrant conserve sous {conflict_rel}"
+        );
+        self.append_conflict_log(&format!(
+            "{}\t{rel}\t-> {conflict_rel}",
+            util::stamp(util::now_millis() / 1000)
+        ));
+        status::log(&self.root_name, &format!("conflit: {rel}"));
+        Ok(())
+    }
+
+    /// Pose le contenu temporaire sur la cible de facon atomique, avec anti-echo.
+    fn apply_tmp(&self, tmp: &Path, target: &Path, rel: &str, hash: i64) -> Result<(), ApplyErr> {
+        if let Some(p) = target.parent() {
+            fs::create_dir_all(p).map_err(ApplyErr::Busy)?;
+        }
+        if target.is_dir() {
+            return Err(ApplyErr::Busy(io::Error::other(
+                "un dossier porte le nom du fichier",
+            )));
+        }
+        lock(&self.suppress_upsert).insert(rel.to_string(), (hash, util::now_millis()));
+        if let Err(e) = util::move_atomic(tmp, target) {
+            lock(&self.suppress_upsert).remove(rel);
+            return Err(ApplyErr::Busy(e));
+        }
+        lock(&self.local).insert(rel.to_string(), State::new(hash, 0, 0));
+        if rel == IGNORE_REL {
+            self.ignore.reload();
+            crate::log!("syncignore mis a jour depuis le pair, regles rechargees");
+        }
+        Ok(())
+    }
+
+    // =========================================================================
+    //  Suppression entrante
+    // =========================================================================
 
     fn handle_incoming_delete(&self, m: &Header) {
-        let rel = &m.rel_path;
-        if self.excluded(rel) {
+        let rel = m.rel_path.clone();
+        if self.excluded(&rel) {
             return;
         }
-        let target = match relpath::resolve_under(&self.dir, rel) {
-            Ok(p) => p,
-            Err(why) => {
-                log(format_args!("hub: suppression refusee ({why})"));
-                return;
-            }
-        };
-        let mut g = self.shared.lock().unwrap();
-
-        if is_regular_file(&target) {
-            let local_hash = index::hash_file(&target).ok();
-            let ref_state = g.index.get(rel);
-            let base_ok = m.base == BASE_UNKNOWN || local_hash == Some(m.base);
-            let local_untouched = ref_state.map(|r| Some(r.hash) == local_hash).unwrap_or(false) && base_ok;
-            if self.policy == ConflictPolicy::KeepBoth && !local_untouched {
-                // Supprime chez le pair mais modifie ici -> on conserve le local ;
-                // on oublie la reference pour qu'il reparte vers le pair.
-                log(format_args!(
-                    "hub: [CONFLIT] {rel} : supprime chez le pair mais modifie ici -> conserve local"
-                ));
-                g.index.remove(rel);
-                return;
-            }
-        }
-        if let Err(e) = fs::remove_file(&target) {
-            if e.kind() != io::ErrorKind::NotFound {
-                log(format_args!("hub: suppression {rel} : {e}"));
-            }
-        }
-        g.index.remove(rel);
-        g.local.remove(rel);
-        if let Some(parent) = target.parent() {
-            self.prune_empty_dirs(parent);
+        let mut g = lock(&self.gate);
+        self.drop_pending(&mut g, &rel);
+        let mark = lock(&self.memo).take_peer(&rel);
+        let choice = mark.map(|p| p.kept == BASE_ABSENT).unwrap_or(false);
+        self.apply_delete(m, &rel, choice);
+        if choice {
+            let _ = self.send_mark(OP_RESOLVED_ACK, &rel, BASE_ABSENT, 0);
         }
     }
 
-    /// Retire les dossiers devenus vides en remontant vers la racine (jamais la
-    /// racine ni .cotransfert).
-    fn prune_empty_dirs(&self, start: &Path) {
-        let root = &self.dir;
-        let meta = root.join(".cotransfert");
-        let mut d = start.to_path_buf();
-        while d.starts_with(root) && d != *root && !d.starts_with(&meta) {
-            let empty = match fs::read_dir(&d) {
-                Ok(mut it) => it.next().is_none(),
-                Err(_) => return, // illisible ou disparu
+    fn apply_delete(&self, m: &Header, rel: &str, choice: bool) {
+        let Some(target) = self.target(rel) else {
+            crate::log!("suppression refusee (chemin invalide) : {rel:?}");
+            return;
+        };
+        if target.is_file() {
+            let local_hash = match index::hash_file(&target) {
+                Ok(h) => h,
+                Err(e) => {
+                    crate::log!("suppression {rel}: {e}");
+                    return;
+                }
             };
-            if !empty {
+            let ref_state = lock(&self.index).get(rel);
+            let base_ok = m.base == BASE_UNKNOWN || local_hash == m.base;
+            let mut untouched = ref_state.map(|r| r.hash == local_hash).unwrap_or(false) && base_ok;
+            let stamp = util::stamp(util::now_millis() / 1000);
+            if self.policy == ConflictPolicy::KeepBoth {
+                if lock(&self.memo).mine(rel).is_some() {
+                    crate::log!(
+                        "[CONFLIT] {rel} : supprime sur l'autre poste mais garde ici par un choix explicite -> conserve"
+                    );
+                    self.append_conflict_log(&format!(
+                        "{stamp}\t{rel}\t(suppression pair ignoree)"
+                    ));
+                    lock(&self.index).remove(rel);
+                    lock(&self.memo).drop_mine(rel);
+                    return;
+                }
+                if choice && local_hash == m.base {
+                    untouched = true;
+                } else if !conflicts::copies_of(&self.root_name, rel).is_empty() {
+                    crate::log!("[CONFLIT] {rel} : supprime sur l'autre poste, conflit en attente ici -> conserve");
+                    self.append_conflict_log(&format!(
+                        "{stamp}\t{rel}\t(suppression pair ignoree)"
+                    ));
+                    return;
+                }
+            }
+            if !untouched && self.policy == ConflictPolicy::KeepBoth {
+                crate::log!(
+                    "[CONFLIT] {rel} : supprime chez le pair mais modifie ici -> conserve local"
+                );
+                self.append_conflict_log(&format!("{stamp}\t{rel}\t(suppression pair ignoree)"));
+                lock(&self.index).remove(rel);
                 return;
+            }
+        }
+        lock(&self.suppress_delete).insert(rel.to_string(), util::now_millis());
+        if let Err(e) = fs::remove_file(&target) {
+            if e.kind() != io::ErrorKind::NotFound {
+                crate::log!("suppression {rel}: {e}");
+                return;
+            }
+        }
+        lock(&self.index).remove(rel);
+        lock(&self.local).remove(rel);
+        if let Some(p) = target.parent() {
+            self.prune_empty_dirs(p);
+        }
+    }
+
+    /// Retire les dossiers devenus vides en remontant (jamais la racine ni .cotransfert).
+    fn prune_empty_dirs(&self, start: &Path) {
+        let meta = self.dir.join(META);
+        let mut d = start.to_path_buf();
+        while d.starts_with(&self.dir) && d != self.dir && !d.starts_with(&meta) {
+            match fs::read_dir(&d) {
+                Ok(mut it) => {
+                    if it.next().is_some() {
+                        return;
+                    }
+                }
+                Err(_) => return,
             }
             if fs::remove_dir(&d).is_err() {
                 return;
@@ -563,140 +1468,45 @@ impl Engine {
         }
     }
 
-    // --- contexte partageable pour un thread d'envoi -----------------------
-
-    fn clone_ctx(&self) -> Engine {
-        Engine {
-            dir: self.dir.clone(),
-            tmp_dir: self.tmp_dir.clone(),
-            is_master: self.is_master,
-            policy: self.policy,
-            root_name: self.root_name.clone(),
-            shared: Arc::clone(&self.shared),
-            writer: Arc::clone(&self.writer),
+    fn append_conflict_log(&self, line: &str) {
+        if let Some(p) = self.conflicts_log.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.conflicts_log)
+        {
+            let _ = writeln!(f, "{line}");
         }
     }
 }
 
-/// Action a executer APRES avoir relache le verrou (envoi lent).
-enum Post {
-    Nothing,
-    Repush(String, i64),
+/// Fichiers temporaires d'une session precedente interrompue.
+fn clean_tmp(dir: &Path) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let _ = fs::remove_file(e.path());
+        }
+    }
 }
 
-// --- fonctions libres ------------------------------------------------------
-
-fn parse_manifest(payload: &[u8]) -> HashMap<String, State> {
+pub fn parse_manifest(payload: &[u8]) -> HashMap<String, State> {
     let mut peer = HashMap::new();
     let text = String::from_utf8_lossy(payload);
     for line in text.split('\n') {
         if line.is_empty() {
             continue;
         }
-        let mut it = line.splitn(4, '\t');
-        let hash = it.next().and_then(|s| s.parse().ok());
-        let mtime = it.next().and_then(|s| s.parse().ok());
-        let size = it.next().and_then(|s| s.parse().ok());
-        let rel = it.next();
-        if let (Some(hash), Some(mtime), Some(size), Some(rel)) = (hash, mtime, size, rel) {
-            if !rel.is_empty() {
-                peer.insert(rel.to_string(), State::new(hash, mtime, size));
-            }
+        let f: Vec<&str> = line.splitn(4, '\t').collect();
+        if f.len() < 4 || f[3].is_empty() {
+            continue;
+        }
+        if let (Ok(h), Ok(t), Ok(s)) = (f[0].parse(), f[1].parse(), f[2].parse()) {
+            peer.insert(f[3].to_string(), State::new(h, t, s));
         }
     }
     peer
-}
-
-/// Scanne l'arbre local en '/'-relatif, sans descendre dans les dossiers exclus.
-fn scan_local(dir: &Path) -> HashMap<String, State> {
-    let mut out = HashMap::new();
-    walk(dir, dir, &mut out);
-    out
-}
-
-fn walk(root: &Path, cur: &Path, out: &mut HashMap<String, State>) {
-    let entries = match fs::read_dir(cur) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let ft = match entry.file_type() {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        let rel = match path.strip_prefix(root) {
-            Ok(r) => r.to_string_lossy().replace('\\', "/"),
-            Err(_) => continue,
-        };
-        // Exclusions : on ne descend pas dans .cotransfert ni dans les copies de conflit.
-        if rel == ".cotransfert" || rel.contains(COPY_TAG) {
-            continue;
-        }
-        if ft.is_dir() {
-            walk(root, &path, out);
-        } else if ft.is_file() {
-            if let Ok(hash) = index::hash_file(&path) {
-                let meta = entry.metadata().ok();
-                let mtime = meta.as_ref().and_then(|m| m.modified().ok());
-                let size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(0);
-                out.insert(rel, State::new(hash, system_millis(mtime), size));
-            }
-        }
-        // symlinks et autres : ignores
-    }
-}
-
-fn is_regular_file(p: &Path) -> bool {
-    fs::metadata(p).map(|m| m.is_file()).unwrap_or(false)
-}
-
-fn system_millis(t: Option<SystemTime>) -> i64 {
-    t.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-fn now_millis() -> i64 {
-    system_millis(Some(SystemTime::now()))
-}
-
-fn now_secs() -> i64 {
-    now_millis() / 1000
-}
-
-fn unique_name() -> String {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    format!("{}-{}", now_millis(), n)
-}
-
-/// Horodatage UTC "yyyyMMdd-HHmmss" (15 caracteres) a partir d'un instant epoch.
-fn utc_stamp(epoch_secs: i64) -> String {
-    let days = epoch_secs.div_euclid(86_400);
-    let secs = epoch_secs.rem_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
-    let (hh, mm, ss) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
-}
-
-/// Calendrier civil a partir d'un nombre de jours depuis 1970-01-01 (algo de
-/// Howard Hinnant, exact, sans table ni dependance).
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-fn log(args: std::fmt::Arguments<'_>) {
-    println!("{args}");
 }
 
 #[cfg(test)]
@@ -704,31 +1514,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manifest_round_trip() {
-        let mut m = HashMap::new();
-        m.insert("a/b.txt".to_string(), State::new(42, 1000, 7));
-        m.insert("c.bin".to_string(), State::new(99, 2000, 0));
-        let mut payload = String::new();
-        for (rel, s) in &m {
-            payload.push_str(&format!("{}\t{}\t{}\t{}\n", s.hash, s.mtime, s.size, rel));
-        }
-        let back = parse_manifest(payload.as_bytes());
-        assert_eq!(back.len(), 2);
-        assert_eq!(back["a/b.txt"].hash, 42);
-        assert_eq!(back["c.bin"].size, 0);
-    }
-
-    #[test]
-    fn utc_stamp_is_15_chars_and_known_epoch() {
-        // 2021-01-01T00:00:00Z = 1609459200
-        assert_eq!(utc_stamp(1_609_459_200), "20210101-000000");
-        assert_eq!(utc_stamp(0), "19700101-000000");
-        assert_eq!(utc_stamp(1_609_459_200).len(), 15);
-    }
-
-    #[test]
-    fn civil_from_days_leap_year() {
-        // 2020-02-29 is day 18321 since epoch.
-        assert_eq!(civil_from_days(18_321), (2020, 2, 29));
+    fn manifest_parse() {
+        let m = parse_manifest(b"42\t1000\t7\ta/b c.txt\n99\t2000\t0\tc.bin\nmauvaise ligne\n");
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["a/b c.txt"].hash, 42);
+        assert_eq!(m["c.bin"].size, 0);
     }
 }
