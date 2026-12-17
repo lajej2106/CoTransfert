@@ -122,6 +122,25 @@ impl TcpSession {
             closed: AtomicBool::new(false),
         }
     }
+
+    // --- Flux brut : le lien clavier-souris, apres son cadre d'ouverture --------
+
+    /// Delai de silence au-dela duquel une lecture echoue.
+    pub fn set_read_timeout(&self, d: Duration) -> io::Result<()> {
+        self.sock.set_read_timeout(Some(d))
+    }
+
+    pub fn read_raw(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut g = self.recv.lock().unwrap_or_else(|e| e.into_inner());
+        g.read(buf)
+    }
+
+    /// Ecrit et envoie tout de suite.
+    pub fn write_raw(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut w = self.send.lock().unwrap_or_else(|e| e.into_inner());
+        w.write_all(bytes)?;
+        w.flush()
+    }
 }
 
 /// Keepalive TCP (detection d'un pair disparu sans fermeture) et tampons larges.

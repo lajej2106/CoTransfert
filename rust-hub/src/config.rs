@@ -1,6 +1,6 @@
 //! Configuration du hub : le meme fichier `cotransfert.conf` (cle=valeur) que
 //! l'agent Java, lu avec les memes regles. Seules les cles utiles au hub sont
-//! retenues ; les autres (km.*, webdav.*, update.auto...) sont ignorees sans
+//! retenues ; les autres (km.edge, webdav.*, update.auto...) sont ignorees sans
 //! erreur, pour qu'un fichier ecrit par la page Java reste lisible tel quel.
 //!
 //! ```text
@@ -14,6 +14,8 @@
 //! drime.token= drime.folder= drime.workspace= drime.url=
 //! relay= relay.<Nom>=       (canal disque)
 //! proxy=system|none|hote:port
+//! km.enabled=false          (relais clavier-souris entre deux clients, canal direct + secret)
+//! km.clipboard=true         (le relais laisse passer le texte copie)
 //! ```
 
 use crate::engine::ConflictPolicy;
@@ -42,6 +44,8 @@ pub struct Config {
     pub relay: String,
     pub relays: BTreeMap<String, String>,
     pub proxy: String,
+    pub km_enabled: bool,
+    pub km_clipboard: bool,
 }
 
 impl Default for Config {
@@ -61,6 +65,8 @@ impl Default for Config {
             relay: String::new(),
             relays: BTreeMap::new(),
             proxy: "system".into(),
+            km_enabled: false,
+            km_clipboard: true,
         }
     }
 }
@@ -130,6 +136,8 @@ impl Config {
                     Ok(n) => c.drime_workspace = n,
                     Err(_) => crate::log!("config: drime.workspace illisible, 0 utilise"),
                 },
+                "km.enabled" => c.km_enabled = v.eq_ignore_ascii_case("true"),
+                "km.clipboard" => c.km_clipboard = !v.eq_ignore_ascii_case("false"),
                 "proxy" => {
                     c.proxy = if v.is_empty() {
                         "system".into()
@@ -208,6 +216,7 @@ mod tests {
             c.root("Autre").unwrap(),
             &PathBuf::from("/srv/autre dossier")
         );
+        assert!(c.km_enabled && c.km_clipboard);
         assert_eq!(c.channel, "drime");
         assert_eq!(c.drime_workspace, 7);
         assert_eq!(c.drime_folder, DEFAULT_DRIME_FOLDER);

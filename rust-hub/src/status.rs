@@ -84,6 +84,8 @@ struct Inner {
     roots: BTreeMap<String, Root>,
     selected_channel: String,
     configured: bool,
+    /// Objet JSON du relais clavier-souris, fourni par `km`.
+    km: String,
     peer_host: String,
     peer_seen: i64,
     peer_seen_direct: i64,
@@ -99,6 +101,7 @@ fn inner() -> &'static Mutex<Inner> {
             roots: BTreeMap::new(),
             selected_channel: String::new(),
             configured: false,
+            km: "{\"enabled\":false,\"available\":false,\"problem\":\"\",\"linked\":false,\"peerReady\":false,\"state\":\"idle\"}".into(),
             peer_host: String::new(),
             peer_seen: 0,
             peer_seen_direct: 0,
@@ -131,6 +134,10 @@ pub fn set_configured(selected: &str, configured: bool) {
         i.selected_channel = selected.to_string();
         i.configured = configured;
     })
+}
+
+pub fn set_km(json: String) {
+    with(|i| i.km = json)
 }
 
 pub fn set_path(name: &str, path: &str) {
@@ -286,7 +293,7 @@ fn shown(i: &Inner, name: &str, r: &Root) -> String {
     r.state.name().into()
 }
 
-/// Corps de GET /api/status (meme forme que l'agent Java ; km toujours desactive ici).
+/// Corps de GET /api/status (meme forme que l'agent Java).
 pub fn json() -> String {
     with(|i| {
         let now = crate::util::now_millis();
@@ -349,9 +356,10 @@ pub fn json() -> String {
             sb.push_str("]}");
         }
         sb.push_str(&format!(
-            "],\"configured\":{},\"channel\":{},\"boot\":0,\"update\":{{}},\"km\":{{\"enabled\":false,\"available\":false,\"problem\":\"\",\"linked\":false,\"peerReady\":false,\"state\":\"idle\"}}}}",
+            "],\"configured\":{},\"channel\":{},\"boot\":0,\"update\":{{}},\"km\":{}}}",
             i.configured,
-            jq(&i.selected_channel)
+            jq(&i.selected_channel),
+            i.km
         ));
         let age = if i.peer_seen == 0 {
             -1

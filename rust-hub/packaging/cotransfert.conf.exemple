@@ -28,3 +28,7 @@ discovery=link
 # relay=/mnt/relais
 # Proxy des canaux en ligne : system (variables HTTPS_PROXY...), none ou hote:port.
 # proxy=system
+# Relais clavier-souris entre deux clients (canal direct et secret obligatoires ;
+# a activer aussi sur les deux clients). km.clipboard=false bloque le texte copie.
+# km.enabled=false
+# km.clipboard=true

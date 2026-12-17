@@ -258,8 +258,21 @@ run_deux() { # <canal> <delai> [args client...]
   [ "$(grep -c "syncignore modifie" "$WORK/hub.out")" -le 4 ] && ok "surveillance au repos (pas de boucle)" || ko "surveillance en boucle"
 }
 
+run_km() {
+  echo "== clavier-souris entre deux clients, relaye par le hub (doublures : ni ecran ni souris reels)"
+  local secret=ESSAI-SECRET-PARTAGE cp="$JAVA_OUT/classes:$JAVA_OUT/test:$JAVA_OUT/e2e"
+  reset; hub_conf direct "secret=$secret" "km.enabled=true"; start_hub "$WORK/hub.conf"
+  api /api/status | grep -q '"km":{"enabled":true' && ok "API : relais actif" || ko "API km"
+  java -cp "$cp" cotransfert.KmRelayMain "$PORT" "$secret" actif | tee "$WORK/km.out" | grep -E "^  (OK|ECHEC)"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || ko "relais clavier-souris"
+  grep -qE "copie de|key 65" "$WORK/hub.out" && ko "frappes ou texte dans le journal" || ok "ni frappe ni texte dans le journal du hub"
+  reset; hub_conf direct "secret=$secret"; start_hub "$WORK/hub.conf"
+  java -cp "$cp" cotransfert.KmRelayMain "$PORT" "$secret" inactif | grep -E "^  (OK|ECHEC)"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || ko "relais inactif par defaut"
+}
+
 mkdir -p "$JAVA_OUT/e2e"
-javac --release 21 -cp "$JAVA_OUT/classes:$JAVA_OUT/test" -d "$JAVA_OUT/e2e" "$HERE/FakeDrimeMain.java" || exit 1
+javac --release 21 -cp "$JAVA_OUT/classes:$JAVA_OUT/test" -d "$JAVA_OUT/e2e" "$HERE/FakeDrimeMain.java" "$HERE/KmRelayMain.java" || exit 1
 case "${1:-tout}" in
   direct) run_direct ;;
   secret) run_secret ;;
@@ -267,8 +280,9 @@ case "${1:-tout}" in
   drime) run_drime ;;
   syncignore) run_syncignore ;;
   migration) run_migration ;;
+  km) run_km ;;
   deux) run_deux direct 30 --peer 127.0.0.1; run_deux disque 90 ;;
-  tout) run_direct; run_secret; run_syncignore; run_migration; run_deux direct 30 --peer 127.0.0.1; run_deux disque 90; run_disque; run_drime ;;
+  tout) run_direct; run_secret; run_syncignore; run_migration; run_km; run_deux direct 30 --peer 127.0.0.1; run_deux disque 90; run_disque; run_drime ;;
 esac
 cleanup
 echo "== journaux dans $WORK"

@@ -79,7 +79,8 @@ verrouille). Regles propres :
   manifestes, CRC-32C, lots et acquittements, chiffrement, fichiers de
   `.cotransfert/`, `cotransfert.conf`. Toute evolution du protocole Java se
   reporte dans `rust-hub/`, et inversement.
-- Canaux portes : `direct`, `drime`, `disque`. Pas de `km`, pas de page web
+- Canaux portes : `direct`, `drime`, `disque`. `km` : relais entre deux
+  clients seulement (le hub n'est ni pilote ni pilotable). Pas de page web
   (l'API locale garde les routes utilisees par `mcp/`).
 - Aucun droit administrateur (service **utilisateur** systemd au besoin).
 - Dependances : bibliotheques auditees, seulement la ou std ne suffit pas.

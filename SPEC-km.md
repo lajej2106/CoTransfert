@@ -213,6 +213,29 @@ Règles :
   Une version plus ancienne saute ces cadres (types inconnus) ; la version du
   protocole ne change pas.
 
+## Relais entre deux clients (hub Rust)
+
+Le hub Rust (`rust-hub/src/km.rs`) ne partage pas son propre clavier : il relie
+**deux clients**. Chacun ouvre son lien habituel vers le hub et parle à « l'autre
+poste » ; le protocole (version 1) et le client Java sont inchangés. Le hub Java ne
+sait pas le faire : un nouveau lien y remplace le précédent.
+
+- **Paire** : les deux plus anciens liens qui acceptent d'être pilotés. Un client en
+  trop reçoit un `HELLO` sans `FLAG_ACCEPTS` et attend. Le hub renvoie un `HELLO` à
+  chaque changement de partenaire : un client doit donc accepter plusieurs `HELLO`.
+- **Prises croisées** : la première arrivée au hub gagne ; l'autre `GRAB` est jeté et
+  son auteur cède en recevant celui du gagnant (règle du client, inchangée).
+- Seuls les événements du client qui pilote passent. `RETURN` libère aussitôt le poste
+  piloté, sans attendre le `RELEASE` de l'autre.
+- **Départ d'un client** : l'autre reçoit `RELEASE` (il était piloté) ou `RETURN` (il
+  pilotait). Battement de cœur et délai de 2 s propres à chaque lien.
+- **Presse-papiers** : transmis seulement après une prise de contrôle dans la paire en
+  cours, jamais du seul fait d'un changement de partenaire.
+- **Sécurité** : `km.enabled=true` aussi sur le hub, secret obligatoire. Le hub
+  déchiffre et rechiffre : c'est un poste de confiance ; rien n'est journalisé ni écrit.
+
+Essai : `rust-hub/e2e/e2e.sh km` (vrais contrôleurs Java, doublures du poste).
+
 ## Reste à valider sur deux vrais postes
 
 Rien de ce qui touche au vrai `Robot`, à la vraie fenêtre ou au vrai `.lnk` n'a

@@ -19,6 +19,7 @@ use crate::drime::DrimeRelayStore;
 use crate::engine::{ConflictPolicy, Engine};
 use crate::frame::{Header, MANIFEST_PATH, OP_FILE, OP_HELLO, OP_KM, OP_MANIFEST, PROTO_VERSION};
 use crate::http::{self, Request, Response};
+use crate::km;
 use crate::mailbox::{self, Codec, MailboxSession, Options};
 use crate::maj::MajRoutes;
 use crate::session::{Session, TcpSession};
@@ -59,6 +60,8 @@ pub struct Agent {
     run_locks: HashMap<String, Arc<Mutex<()>>>,
     /// Un seul changement de canal a la fois.
     switch_lock: Mutex<()>,
+    /// Relais clavier-souris entre deux clients.
+    km: km::Relay,
 }
 
 impl Agent {
@@ -72,6 +75,7 @@ impl Agent {
         Arc::new(Agent {
             channel: cfg.channel.clone(),
             master: cfg.is_master(),
+            km: km::Relay::new(cfg.km_enabled, cfg.km_clipboard),
             policy: cfg.policy(),
             cfg,
             conf_path,
@@ -137,7 +141,19 @@ impl Agent {
                 crate::log!("hub : aucun canal choisi (channel=), rien n'est synchronise. Choisir direct, drime ou disque.");
                 idle()
             }
-            "direct" => self.hub_direct(),
+            "direct" => {
+                if self.cfg.km_enabled {
+                    crate::log!(
+                        "km: relais clavier-souris entre deux clients {}",
+                        if has_secret {
+                            "actif"
+                        } else {
+                            "indisponible : secret partage requis"
+                        }
+                    );
+                }
+                self.hub_direct()
+            }
             id => {
                 let mut started = 0;
                 for (name, dir) in self.cfg.roots.clone() {
@@ -248,9 +264,19 @@ impl Agent {
             }
         };
         if hello.op == OP_KM {
-            crate::log!(
-                "hub: lien clavier-souris refuse (non pris en charge par ce hub) depuis {peer}"
-            );
+            let refused = if self.key.is_none() {
+                "secret partage requis (le clavier ne circule jamais en clair)".to_string()
+            } else if hello.size != 0 || hello.hash != i64::from(km::VERSION) {
+                format!(
+                    "protocole v{} chez le client, v{} ici",
+                    hello.hash,
+                    km::VERSION
+                )
+            } else {
+                self.km.serve(Arc::clone(&s), &peer.to_string());
+                return;
+            };
+            crate::log!("hub: lien clavier-souris refuse depuis {peer} : {refused}");
             s.close();
             return;
         }

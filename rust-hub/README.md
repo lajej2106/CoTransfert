@@ -58,13 +58,38 @@ clients utilisent le canal (et le secret) du hub.
   lors de l'ajout du deuxieme ; ensuite l'ordre n'a plus d'importance.
 - Le **hub Java ne sait pas** partager un chemin entre deux noms.
 
+## Clavier et souris entre deux clients
+
+Le hub peut **relayer** le partage clavier-souris entre deux clients : on pilote
+l'un avec le clavier et la souris de l'autre, dans les deux sens, et le texte
+copie suit. Le hub lui-meme n'est jamais pilote. Aucune mise a jour des clients :
+chacun voit l'autre comme « l'autre poste ».
+
+```text
+# hub                      # client 1 (a gauche)      # client 2 (a droite)
+channel=direct             channel=direct             channel=direct
+secret=...                 secret=... (le meme)       secret=... (le meme)
+km.enabled=true            km.enabled=true            km.enabled=true
+                           km.edge=droite             km.edge=gauche
+```
+
+- Desactive par defaut : a activer sur le hub **et** sur les deux clients. Canal
+  `direct` et secret obligatoires.
+- **Deux clients a la fois**, les deux premiers relies ; un troisieme attend qu'une
+  place se libere. Pour choisir, ne laisser `km.enabled=true` que sur ces deux-la.
+- Le hub dechiffre puis rechiffre : frappes et texte copie passent par sa memoire,
+  jamais par son journal ni son disque. `km.clipboard=false` sur le hub bloque le texte.
+- Etat dans `/api/status` : `self.km.relay` (`clients`, `paired`, `driving`).
+
+Details et limites : `SPEC-km.md`.
+
 ## Construire et tester
 
 ```bash
 cargo build --release          # binaire : target/release/cotransfert-hub
 cargo test                     # tests unitaires
 e2e/build-java.sh              # construit le client Java de reference
-e2e/e2e.sh tout                # hub Rust <-> client Java : direct, direct chiffre, deux clients, disque, drime
+e2e/e2e.sh tout                # hub Rust <-> client Java : direct, direct chiffre, deux clients, clavier-souris, disque, drime
 ```
 
 Si un vrai hub tourne deja sur ce poste (port 47777) : `export PORT=47877` avant
@@ -113,7 +138,8 @@ y publie (PUT) puis y lit la mise a jour scellee du `cotransfert.jar`.
 
 ## Ce qui n'est pas porte
 
-- Partage clavier-souris (`km`) : la connexion est refusee proprement.
+- Partage clavier-souris avec le hub lui-meme (le hub relaie, voir plus haut, mais
+  ne pilote pas et n'est pas pilote).
 - Page web (IHM) : remplacee par la configuration fichier et l'API locale.
 - Canal `webdav` (non demande pour le hub).
 - Valise (`--export`/`--import`).

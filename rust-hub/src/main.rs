@@ -21,6 +21,7 @@ mod engine;
 mod frame;
 mod http;
 mod index;
+mod km;
 #[macro_use]
 mod log;
 mod mailbox;
