@@ -27,14 +27,48 @@ Changer de canal ne perd rien : les lots non acquittes restent dans le spool et
 sont redeposes dans le nouveau canal ; ils ne sont abandonnes qu'une fois le
 lien direct reconcilie.
 
+## Plusieurs clients sur un meme dossier
+
+Le hub peut relayer un dossier entre plusieurs clients : **un nom de dossier par
+client, tous sur le meme chemin du hub**.
+
+```text
+# hub                                        # client 1
+root.MonProjet=/srv/sync/MonProjet           root.MonProjet=C:\work\MonProjet
+root.MonProjet-poste2=/srv/sync/MonProjet
+                                             # client 2
+                                             root.MonProjet-poste2=C:\work\MonProjet
+```
+
+Creations, modifications et suppressions d'un client arrivent sur le hub puis
+partent vers les autres ; un client absent rattrape son retard a sa prochaine
+session. Cela vaut pour tous les canaux, sans mise a jour des clients. Tous les
+clients utilisent le canal (et le secret) du hub.
+
+- **Un nom par poste, jamais partage** : deux postes sous le meme nom se coupent
+  mutuellement la session (le journal du hub le signale sur le canal `direct`)
+  et melangeraient leurs lots sur `drime` ou `disque`.
+- **Conflits** : si deux clients modifient le meme fichier chacun de leur cote, la
+  premiere version arrivee reste en place, l'autre est gardee a cote sur le hub ;
+  `/api/conflicts` indique par `root` de quel client elle vient. Le choix fait
+  sur le hub part vers tous les clients.
+- **Sur disque** : le premier client garde `.cotransfert/` (index, spool) comme
+  avant ; les autres ont `.cotransfert/clients/<nom>/`. Pour un dossier deja
+  synchronise par une version anterieure, laisser le nom existant **en premier**
+  lors de l'ajout du deuxieme ; ensuite l'ordre n'a plus d'importance.
+- Le **hub Java ne sait pas** partager un chemin entre deux noms.
+
 ## Construire et tester
 
 ```bash
 cargo build --release          # binaire : target/release/cotransfert-hub
 cargo test                     # tests unitaires
 e2e/build-java.sh              # construit le client Java de reference
-e2e/e2e.sh tout                # hub Rust <-> client Java : direct, direct chiffre, disque, drime
+e2e/e2e.sh tout                # hub Rust <-> client Java : direct, direct chiffre, deux clients, disque, drime
 ```
+
+Si un vrai hub tourne deja sur ce poste (port 47777) : `export PORT=47877` avant
+les deux scripts `e2e/`.
 
 Les essais de bout en bout tournent sur une seule machine (Linux ou WSL) contre
 le **vrai client Java** ; le canal drime utilise le faux serveur des tests Java
@@ -58,6 +92,12 @@ cotransfert-hub --new-secret                                  # genere un secret
 - Le processus se surveille lui-meme : il relance son travailleur apres un
   changement de reglage (code 75) ou un incident. Sous Linux, un service
   **utilisateur** systemd est fourni (`packaging/cotransfert-hub.service`).
+
+### En conteneur
+
+`docker build -t cotransfert-hub rust-hub` construit une image du hub seul
+(binaire statique, sans root) ; volumes, ports et droits sont decrits en tete de
+`rust-hub/Dockerfile`.
 
 ## API locale (boucle locale seulement)
 

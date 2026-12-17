@@ -379,8 +379,9 @@ de données). Les points ci-dessous sont la réflexion d'origine.
 
 ## 5. Ouverture à d'autres contextes
 
-- **Plus de deux postes** : un hub, plusieurs clients (le routage par `OP_HELLO`
-  s'y prête ; reste la propagation client → hub → autres clients).
+- **Plus de deux postes** : fait dans le hub Rust (un nom de dossier par client,
+  même chemin sur le hub, voir `rust-hub/README.md`) ; reste à porter dans le
+  hub Java.
 - **Autres systèmes** : le cœur Java est portable ; la découverte (`arp -a`) et
   les lanceurs sont à décliner pour Linux et macOS.
 - **Lanceurs** : variante `.cmd` complète pour les postes où PowerShell est

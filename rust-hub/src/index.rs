@@ -83,14 +83,13 @@ pub fn crc32c(b: &[u8]) -> u32 {
 
 /// CRC-32C de tout le contenu du fichier, rendu en i64 (toujours >= 0).
 pub fn hash_file(p: &Path) -> io::Result<i64> {
-    hash_prefix(p, i64::MAX)
+    hash_reader(&mut File::open(p)?, i64::MAX)
 }
 
-/// CRC-32C des `len` PREMIERS octets (meme calcul que `hash_file`). Borne
+/// CRC-32C des `len` PREMIERS octets lus (meme calcul que `hash_file`). Borne
 /// l'empreinte a la taille reellement envoyee pour un journal qui grossit.
-pub fn hash_prefix(p: &Path, len: i64) -> io::Result<i64> {
+pub fn hash_reader(f: &mut dyn Read, len: i64) -> io::Result<i64> {
     let mut crc = Crc32c::new();
-    let mut f = File::open(p)?;
     let mut buf = vec![0u8; 1 << 20];
     let mut remaining = if len < 0 { 0 } else { len as u64 };
     while remaining > 0 {
@@ -121,7 +120,7 @@ impl State {
     }
 }
 
-/// Index de reference, persiste en TSV dans `<dir>/.cotransfert/index.tsv`.
+/// Index de reference, persiste en TSV dans `<etat>/index.tsv` (voir `state`).
 /// La synchronisation entre threads est assuree par l'appelant (verrou "gate").
 pub struct Index {
     map: HashMap<String, State>,
@@ -130,10 +129,10 @@ pub struct Index {
 }
 
 impl Index {
-    pub fn new(sync_dir: &Path) -> Index {
+    pub fn new(state_dir: &Path) -> Index {
         Index {
             map: HashMap::new(),
-            file: sync_dir.join(".cotransfert").join("index.tsv"),
+            file: state_dir.join("index.tsv"),
             dirty: false,
         }
     }
@@ -249,7 +248,7 @@ mod tests {
     #[test]
     fn index_tsv_round_trip() {
         let dir = std::env::temp_dir().join(format!("cot-idx-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join(".cotransfert")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         let mut a = Index::new(&dir);
         a.put("sous/fichier a espaces.txt", State::new(42, 1000, 7));
         a.put("autre.bin", State::new(0xFFFF_FFFF, 2000, 0));

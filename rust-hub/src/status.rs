@@ -68,6 +68,8 @@ impl Root {
 
 #[derive(Debug, Clone)]
 struct PeerRoot {
+    /// Poste client de ce dossier (plusieurs clients possibles).
+    host: String,
     state: String,
     remaining: i64,
     conflicts: i64,
@@ -244,6 +246,7 @@ pub fn peer_report(payload: &str, name: &str, channel: &str) {
         i.peer_roots.insert(
             name.to_string(),
             PeerRoot {
+                host: f[0].to_string(),
                 state: f[1].to_string(),
                 remaining: f[2].parse().unwrap_or(0),
                 conflicts: f[3].parse().unwrap_or(0),
@@ -371,8 +374,9 @@ pub fn json() -> String {
             let age = (now - p.updated).max(0);
             let live = p.channel != "direct" || age < DIRECT_FRESH_MS;
             sb.push_str(&format!(
-                "{{\"name\":{},\"state\":{},\"remaining\":{},\"conflicts\":{},\"last\":{},\"channel\":{},\"age\":{},\"live\":{}}}",
+                "{{\"name\":{},\"host\":{},\"state\":{},\"remaining\":{},\"conflicts\":{},\"last\":{},\"channel\":{},\"age\":{},\"live\":{}}}",
                 jq(name),
+                jq(&p.host),
                 jq(&p.state),
                 p.remaining,
                 p.conflicts,

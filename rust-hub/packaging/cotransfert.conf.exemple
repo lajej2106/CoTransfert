@@ -8,6 +8,9 @@ conflict=keep-both
 # Dossiers a synchroniser : root.<NomLogique>=<chemin local>.
 # Le NomLogique doit etre identique sur le client ; le chemin, non.
 root.MonProjet=/srv/sync/MonProjet
+# Deuxieme client sur le meme dossier : un autre nom, le meme chemin. Le hub relaie
+# les changements d'un client a l'autre. Jamais deux postes sous le meme nom.
+# root.MonProjet-poste2=/srv/sync/MonProjet
 # Canal : direct (cable USB-C / Thunderbolt, ou tout lien ou le client joint le hub),
 # drime (stockage en ligne Drime) ou disque (dossier relais). Le meme sur les deux postes.
 channel=direct

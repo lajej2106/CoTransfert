@@ -27,6 +27,7 @@ mod mailbox;
 mod maj;
 mod relpath;
 mod session;
+mod state;
 mod status;
 mod store;
 mod syncignore;

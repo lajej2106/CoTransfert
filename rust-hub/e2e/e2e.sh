@@ -3,7 +3,9 @@
 # machine (Linux / WSL). Canaux : direct (clair puis chiffre), disque, drime
 # (faux serveur Drime des tests Java). Rien n'appelle un service reel.
 #
-#   e2e/build-java.sh && e2e/e2e.sh [direct|secret|disque|drime|tout]
+#   e2e/build-java.sh && e2e/e2e.sh [direct|secret|disque|drime|...|tout]
+#
+# Si un vrai hub occupe deja le port 47777 : PORT=<n> pour les DEUX scripts.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CRATE="$(cd "$HERE/.." && pwd)"
@@ -11,6 +13,7 @@ JAVA_OUT="${OUT:-$HOME/cot-java}"
 JAR="$JAVA_OUT/cotransfert.jar"
 WORK="${WORK:-$(mktemp -d /tmp/cot-e2e.XXXXXX)}"
 HUB="${HUB_BIN:-}"
+PORT="${PORT:-47777}"
 FAILS=0
 PIDS=()
 
@@ -35,7 +38,7 @@ api() { curl -s -H 'Host: 127.0.0.1:47791' "http://127.0.0.1:47791$1"; }
 api_post() { curl -s -H 'Content-Type: application/json' -H 'X-CoTransfert: 1' -d "$2" "http://127.0.0.1:47791$1"; }
 
 start_hub() { # <conf>
-  "$HUB" --config "$1" --web-port 47791 --no-supervise >"$WORK/hub.out" 2>&1 & PIDS+=($!)
+  "$HUB" --config "$1" --port "$PORT" --web-port 47791 --no-supervise >"$WORK/hub.out" 2>&1 & PIDS+=($!)
   sleep 0.5
 }
 start_client() { # <conf> [args...]
@@ -194,6 +197,67 @@ run_migration() {
   [ "$resent" -le 1 ] && ok "rien n'est renvoye inutilement ($resent envoi)" || ko "renvois inutiles : $resent"
 }
 
+# Deux clients sur le meme dossier du hub : un nom par client (A et A2), un seul
+# chemin sur le hub. Le hub relaie tout d'un client a l'autre.
+start_client2() { # [args...]
+  java -Djava.net.preferIPv4Stack=true -jar "$JAR" --config "$WORK/poste2/cli.conf" --no-web --no-browser "$@" >"$WORK/client2.out" 2>&1 & PID2=$!; PIDS+=($PID2)
+}
+stop_client2() { kill "$PID2" 2>/dev/null; wait "$PID2" 2>/dev/null; sleep 1; }
+all_have() { has "$WORK/hub/A/$1" "$2" && has "$WORK/cli/A/$1" "$2" && has "$WORK/poste2/A/$1" "$2"; }
+all_gone() { gone "$WORK/hub/A/$1" && gone "$WORK/cli/A/$1" && gone "$WORK/poste2/A/$1"; }
+no_copies() { copies_is "$WORK/hub/A" 0 && copies_is "$WORK/cli/A" 0 && copies_is "$WORK/poste2/A" 0; }
+same_trees() { diff -r -x .cotransfert "$WORK/hub/A" "$WORK/cli/A" >/dev/null && diff -r -x .cotransfert "$WORK/hub/A" "$WORK/poste2/A" >/dev/null; }
+
+run_deux() { # <canal> <delai> [args client...]
+  local ch=$1 T=$2; shift 2
+  echo "== deux clients sur un dossier du hub ($ch)"
+  reset; rm -rf "$WORK/poste2"; mkdir -p "$WORK/poste2/A"
+  local extra=(); [ "$ch" = disque ] && extra=("relay=$WORK/relais" "secret=ESSAI-LOTS-PARTAGES-01")
+  hub_conf "$ch" "${extra[@]}"; cli_conf "$ch" "${extra[@]}"
+  # client 1 seul d'abord : son index existe avant l'arrivee du client 2
+  start_hub "$WORK/hub.conf"; start_client "$WORK/cli.conf" "$@"
+  wait_for "$T" same "$WORK/cli/A/gros.bin" "$WORK/hub/A/gros.bin" && wait_for "$T" same "$WORK/hub/A/a.txt" "$WORK/cli/A/a.txt" \
+    && ok "client 1 seul" || ko "client 1 seul"
+  sleep 17; cleanup                             # l'index est enregistre toutes les 15 s
+  # client 2 ajoute, AVANT l'autre dans le fichier (l'ordre ne doit rien changer)
+  { echo "root.A2=$WORK/hub/A"; cat "$WORK/hub.conf"; } > "$WORK/hub.conf.tmp" && mv "$WORK/hub.conf.tmp" "$WORK/hub.conf"
+  { echo "role=client"; echo "conflict=keep-both"; echo "root.A2=$WORK/poste2/A"; echo "channel=$ch"; printf '%s\n' "${extra[@]}"; } > "$WORK/poste2/cli.conf"
+  echo "du poste 2" > "$WORK/poste2/A/p2.txt"
+  echo "modifie entre-temps" > "$WORK/cli/A/c.txt"; rm -r "$WORK/cli/A/dir"
+  start_hub "$WORK/hub.conf"; start_client "$WORK/cli.conf" "$@"; start_client2 "$@"
+
+  wait_for "$T" all_have p2.txt "poste 2" && ok "fichier du client 2 recu par le client 1" || ko "p2.txt"
+  wait_for "$T" all_have c.txt "entre-temps" && ok "modification hors ligne du client 1 recue par le client 2" || ko "c.txt"
+  wait_for "$T" all_gone dir/deep.txt && ok "suppression hors ligne du client 1 (index garde)" || ko "dir/deep.txt"
+  wait_for "$T" same "$WORK/cli/A/gros.bin" "$WORK/poste2/A/gros.bin" && ok "gros fichier relaye" || ko "gros.bin"
+
+  echo "tour 1" > "$WORK/cli/A/tour.txt";       wait_for "$T" all_have tour.txt "tour 1" && ok "creation live client 1 -> client 2" || ko "tour 1"
+  echo "tour 2" > "$WORK/poste2/A/tour.txt";    wait_for "$T" all_have tour.txt "tour 2" && ok "modification live client 2 -> client 1" || ko "tour 2"
+  echo "tour 1" > "$WORK/cli/A/tour.txt";       wait_for "$T" all_have tour.txt "tour 1" && ok "retour au contenu precedent" || ko "retour tour 1"
+  rm "$WORK/poste2/A/tour.txt";                 wait_for "$T" all_gone tour.txt && ok "suppression live client 2 -> client 1" || ko "suppression tour.txt"
+  echo "recree" > "$WORK/cli/A/tour.txt";       wait_for "$T" all_have tour.txt "recree" && ok "recreation apres suppression" || ko "recreation"
+  for i in $(seq 1 60); do echo "un $i" > "$WORK/cli/A/rafale1-$i.txt"; echo "deux $i" > "$WORK/poste2/A/rafale2-$i.txt"; done
+  wait_for "$T" same_trees && ok "rafales croisees (120 fichiers)" || ko "rafales : arbres differents"
+  no_copies && ok "aucun faux conflit" || ko "faux conflit"
+
+  # hors ligne : le client 2 rattrape ce que le client 1 a fait sans lui
+  sleep 17; stop_client2
+  echo "sans le poste 2" > "$WORK/cli/A/p2.txt"; rm "$WORK/cli/A/rafale2-1.txt"; echo "v1 du 1" > "$WORK/cli/A/tour.txt"
+  wait_for "$T" has "$WORK/hub/A/tour.txt" "v1 du 1"; wait_for "$T" gone "$WORK/hub/A/rafale2-1.txt"
+  sleep 1.2; echo "v1 du 2" > "$WORK/poste2/A/tour.txt"    # meme fichier des deux cotes : vrai conflit
+  start_client2 "$@"
+  wait_for "$T" all_have p2.txt "sans le poste 2" && ok "modification rattrapee par le client 2" || ko "p2.txt hors ligne"
+  wait_for "$T" all_gone rafale2-1.txt && ok "suppression rattrapee par le client 2" || ko "suppression hors ligne"
+  wait_for "$T" copies_is "$WORK/hub/A" 1 && ok "conflit client 1 / client 2 garde sur le hub" || ko "copie de conflit"
+  { has "$WORK/hub/A/tour.txt" "v1 du 1" && has "$WORK/cli/A/tour.txt" "v1 du 1"; } && ok "version du client 1 intacte" || ko "tour.txt ecrase"
+  api /api/conflicts | grep -q '"count":1,"conflicts":\[{"root":"A2"' && ok "API : un seul conflit, attribue au client 2" || ko "API : $(api /api/conflicts)"
+  api_post /api/conflicts/resolve '{"all":true,"keep":"theirs"}' | grep -q '"ok":true' && ok "resolution par l'API" || ko "resolution"
+  wait_for "$T" all_have tour.txt "v1 du 2" && ok "version choisie recue par les deux clients" || ko "choix non relaye"
+  wait_for "$T" no_copies && ok "copies retirees partout" || ko "copies restantes"
+  wait_for "$T" same_trees && ok "trois dossiers identiques" || ko "arbres differents"
+  [ "$(grep -c "syncignore modifie" "$WORK/hub.out")" -le 4 ] && ok "surveillance au repos (pas de boucle)" || ko "surveillance en boucle"
+}
+
 mkdir -p "$JAVA_OUT/e2e"
 javac --release 21 -cp "$JAVA_OUT/classes:$JAVA_OUT/test" -d "$JAVA_OUT/e2e" "$HERE/FakeDrimeMain.java" || exit 1
 case "${1:-tout}" in
@@ -203,7 +267,8 @@ case "${1:-tout}" in
   drime) run_drime ;;
   syncignore) run_syncignore ;;
   migration) run_migration ;;
-  tout) run_direct; run_secret; run_syncignore; run_migration; run_disque; run_drime ;;
+  deux) run_deux direct 30 --peer 127.0.0.1; run_deux disque 90 ;;
+  tout) run_direct; run_secret; run_syncignore; run_migration; run_deux direct 30 --peer 127.0.0.1; run_deux disque 90; run_disque; run_drime ;;
 esac
 cleanup
 echo "== journaux dans $WORK"

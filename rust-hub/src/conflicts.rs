@@ -8,12 +8,15 @@
 //!
 //! La resolution passe par le moteur du dossier s'il tourne (jamais d'ecriture
 //! concurrente), sinon directement sur le disque et l'index, sous le verrou du
-//! dossier. La memoire des choix (`.cotransfert/resolutions.tsv`, meme format
+//! dossier. Quand plusieurs clients partagent un dossier du hub, chacun a son
+//! journal et sa memoire (voir `state`) : un conflit appartient au client dont la
+//! version a ete mise de cote, et le choix lui est envoye. La memoire des choix (`.cotransfert/resolutions.tsv`, meme format
 //! que le Java) fait partir le choix a la prochaine session s'il n'a pas pu partir.
 
 use crate::engine::Engine;
 use crate::frame::BASE_ABSENT;
 use crate::index::{self, Index, State};
+use crate::state;
 use crate::syncignore::{COPY_TAG, META};
 use crate::util;
 use std::collections::{BTreeMap, HashSet};
@@ -88,9 +91,9 @@ pub struct Memo {
 }
 
 impl Memo {
-    pub fn new(dir: &Path) -> Memo {
+    pub fn new(state_dir: &Path) -> Memo {
         Memo {
-            file: dir.join(META).join("resolutions.tsv"),
+            file: state_dir.join("resolutions.tsv"),
             mine: BTreeMap::new(),
             peer: BTreeMap::new(),
             dirty: false,
@@ -256,8 +259,8 @@ pub struct Entry {
 }
 
 /// Lignes "date TAB chemin TAB -> copie" ; toute autre forme est ignoree.
-fn parse_log(dir: &Path) -> Vec<(String, String, String)> {
-    let Ok(text) = fs::read_to_string(dir.join(META).join("conflicts.log")) else {
+fn parse_log(state_dir: &Path) -> Vec<(String, String, String)> {
+    let Ok(text) = fs::read_to_string(state_dir.join("conflicts.log")) else {
         return Vec::new();
     };
     let mut seen = HashSet::new();
@@ -306,7 +309,7 @@ fn parse_log(dir: &Path) -> Vec<(String, String, String)> {
 
 fn snapshot(name: &str, dir: &Path) -> Vec<Entry> {
     let mut out = Vec::new();
-    for (when, rel, copy) in parse_log(dir) {
+    for (when, rel, copy) in parse_log(&state::state_dir(name, dir)) {
         let Ok(cm) = fs::symlink_metadata(dir.join(&copy)) else {
             continue;
         };
@@ -600,9 +603,13 @@ fn pass(r: &Root, round: &[Item], mine: bool) -> BTreeMap<String, String> {
         if g.is_some() {
             continue;
         }
-        let mut idx = Index::new(&r.dir);
+        // un autre client de ce dossier peut avoir son moteur en route
+        let dir_lock = state::dir_lock(&r.dir);
+        let _w = dir_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let st = state::state_dir(&r.name, &r.dir);
+        let mut idx = Index::new(&st);
         idx.load();
-        let mut memo = Memo::new(&r.dir);
+        let mut memo = Memo::new(&st);
         memo.load();
         let ko = choose(&r.dir, &mut idx, &mut memo, round, mine, &mut |_, _| {});
         crate::log!(
@@ -795,7 +802,7 @@ mod tests {
         m.put_mine("a b.txt", 1, 2, 3);
         m.put_peer("c.txt", 4, -1);
         m.save();
-        let text = fs::read_to_string(dir.join(".cotransfert/resolutions.tsv")).unwrap();
+        let text = fs::read_to_string(dir.join("resolutions.tsv")).unwrap();
         assert!(text.starts_with("M\t1\t2\t3\t"));
         assert!(text.contains("\t0\ta b.txt\n"));
         let mut n = Memo::new(&dir);

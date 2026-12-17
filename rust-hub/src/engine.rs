@@ -8,6 +8,10 @@
 //! synchronise, fichiers en attente sur cible verrouillee, remontee d'etat
 //! (OP_STATUS). Jamais de perte silencieuse.
 //!
+//! Plusieurs moteurs (un par client) peuvent tourner sur le meme dossier : chacun
+//! a son etat (`state`), les ecritures passent par un verrou commun, et ce que
+//! l'un ecrit est vu par la surveillance des autres, qui l'envoient a leur client.
+//!
 //! Le moteur ne parle qu'a une `Session` : lien direct ou canal par lots.
 
 use crate::conflicts::{self, Item, Memo, Peer};
@@ -18,13 +22,14 @@ use crate::frame::{
 use crate::index::{self, Index, State};
 use crate::relpath;
 use crate::session::{self, Session};
+use crate::state;
 use crate::status;
 use crate::syncignore::{self, SyncIgnore, IGNORE_REL, META};
 use crate::util;
 use crate::watcher::{self, Kind, Watcher};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -77,6 +82,13 @@ pub struct Engine {
     ignore: SyncIgnore,
     running: AtomicBool,
     gate: Mutex<Gate>,
+    /// Ecritures dans le dossier, commun aux moteurs qui le partagent. Toujours
+    /// pris APRES `gate`, jamais garde pendant un envoi.
+    dir_lock: Arc<Mutex<()>>,
+    /// Evenements recus avant l'envoi du manifeste (None : envoi direct).
+    early: Mutex<Option<Vec<watcher::Event>>>,
+    /// Le systeme a perdu des evenements : comparer le disque a l'index.
+    rescan_asked: Arc<AtomicBool>,
     index: Mutex<Index>,
     memo: Mutex<Memo>,
     /// Etat local courant (rel -> etat), alimente par le scan puis les ecritures.
@@ -102,13 +114,14 @@ impl Engine {
         role: &str,
     ) -> Arc<Engine> {
         let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        let meta = dir.join(META);
+        let state = state::state_dir(root_name, &dir);
+        let dir_lock = state::dir_lock(&dir);
         Arc::new(Engine {
-            tmp_dir: meta.join("tmp"),
-            conflicts_log: meta.join("conflicts.log"),
+            tmp_dir: state.join("tmp"),
+            conflicts_log: state.join("conflicts.log"),
             ignore: SyncIgnore::new(&dir),
-            index: Mutex::new(Index::new(&dir)),
-            memo: Mutex::new(Memo::new(&dir)),
+            index: Mutex::new(Index::new(&state)),
+            memo: Mutex::new(Memo::new(&state)),
             dir,
             is_master,
             policy,
@@ -120,6 +133,9 @@ impl Engine {
                 pending: HashMap::new(),
                 stopped: false,
             }),
+            dir_lock,
+            early: Mutex::new(Some(Vec::new())),
+            rescan_asked: Arc::new(AtomicBool::new(false)),
             local: Mutex::new(HashMap::new()),
             suppress_upsert: Mutex::new(HashMap::new()),
             suppress_delete: Mutex::new(HashMap::new()),
@@ -184,6 +200,23 @@ impl Engine {
             self.session.channel()
         );
 
+        // 0) surveillance d'abord : ce qu'un autre client change pendant le scan ne
+        //    doit pas etre manque ; ces evenements attendent l'envoi du manifeste
+        let me = Arc::clone(self);
+        let excl = Arc::clone(self);
+        match Watcher::start(
+            &self.dir,
+            Arc::clone(&self.rescan_asked),
+            move |rel| excl.excluded(rel),
+            move |ev| me.on_local_event(ev),
+        ) {
+            Ok(w) => {
+                crate::log!("{}: surveillance live active", self.role);
+                *watcher = Some(w);
+            }
+            Err(e) => crate::log!("{}: surveillance live indisponible ({e})", self.role),
+        }
+
         // 1) scan initial
         let scanned = self.scan_local();
         crate::log!("{}: scan initial = {} fichier(s)", self.role, scanned.len());
@@ -202,20 +235,8 @@ impl Engine {
         // 3) notre manifeste
         self.send_manifest()?;
 
-        // 4) surveillance live
-        let me = Arc::clone(self);
-        let excl = Arc::clone(self);
-        match Watcher::start(
-            &self.dir,
-            move |rel| excl.excluded(rel),
-            move |ev| me.on_local_event(ev),
-        ) {
-            Ok(w) => {
-                crate::log!("{}: surveillance live active", self.role);
-                *watcher = Some(w);
-            }
-            Err(e) => crate::log!("{}: surveillance live indisponible ({e})", self.role),
-        }
+        // 4) changements survenus depuis le debut du scan, puis envoi live
+        self.replay_early();
         status::recompute(&self.root_name, true);
 
         // 5) remontee d'etat vers le pair, fichiers en attente, sauvegardes periodiques
@@ -244,7 +265,7 @@ impl Engine {
                 lock(&self.memo).save();
                 last_save = util::now_millis();
             }
-            if watcher::take_rescan(&self.dir) {
+            if self.rescan_asked.swap(false, Ordering::SeqCst) {
                 self.rescan();
             }
             status::recompute(&self.root_name, true);
@@ -600,6 +621,32 @@ impl Engine {
     }
 
     fn on_local_event(&self, ev: watcher::Event) {
+        {
+            let mut early = lock(&self.early);
+            if let Some(q) = early.as_mut() {
+                q.push(ev);
+                return;
+            }
+        }
+        self.live_event(ev);
+    }
+
+    /// Traite les evenements retenus, sauf ce que le manifeste annonce deja.
+    fn replay_early(&self) {
+        let mut early = lock(&self.early); // les evenements suivants attendent leur tour
+        for ev in early.take().unwrap_or_default() {
+            let announced = lock(&self.local).get(&ev.rel).map(|s| s.hash);
+            if ev.kind == Kind::Upsert
+                && announced.is_some()
+                && index::hash_file(&ev.abs).ok() == announced
+            {
+                continue;
+            }
+            self.live_event(ev);
+        }
+    }
+
+    fn live_event(&self, ev: watcher::Event) {
         if !self.running() || self.excluded(&ev.rel) {
             return;
         }
@@ -657,12 +704,16 @@ impl Engine {
             return Ok(());
         }
         let hash = index::hash_file(&ev.abs)?;
-        {
-            let mut sup = lock(&self.suppress_upsert);
-            if sup.get(&ev.rel).map(|s| s.0 == hash).unwrap_or(false) {
-                sup.remove(&ev.rel);
-                return Ok(()); // notre propre ecriture
-            }
+        // le fichier existe : une suppression que nous avions faite est depassee
+        lock(&self.suppress_delete).remove(&ev.rel);
+        // retire dans tous les cas : un autre contenu signifie que quelqu'un a ecrit depuis
+        let own = lock(&self.suppress_upsert).remove(&ev.rel);
+        if own.map(|s| s.0 == hash).unwrap_or(false) {
+            return Ok(()); // notre propre ecriture
+        }
+        if ev.rel == IGNORE_REL {
+            self.ignore.reload(); // regles modifiees ici ou par un autre client : appliquees tout de suite
+            crate::log!("syncignore modifie sur ce poste, regles rechargees");
         }
         if lock(&self.index)
             .get(&ev.rel)
@@ -670,10 +721,6 @@ impl Engine {
             .unwrap_or(false)
         {
             return Ok(()); // aucun vrai changement
-        }
-        if ev.rel == IGNORE_REL {
-            self.ignore.reload(); // regles modifiees ici : appliquees tout de suite, puis envoyees au pair
-            crate::log!("syncignore modifie sur ce poste, regles rechargees");
         }
         self.send_counted(&ev.rel, None)
     }
@@ -750,14 +797,22 @@ impl Engine {
     /// Rend vrai si le fichier a ete envoye, faux s'il n'existe plus.
     fn send_local_file(&self, rel: &str, base: i64) -> io::Result<bool> {
         let abs = self.dir.join(rel);
-        let meta = match fs::metadata(&abs) {
-            Ok(m) if m.is_file() => m,
-            _ => return Ok(false),
+        if !abs.is_file() {
+            return Ok(false);
+        }
+        // un seul descripteur pour l'empreinte ET l'envoi : si un autre client
+        // remplace le fichier entre-temps, on envoie l'ancien contenu en entier
+        let mut f = match File::open(&abs) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
         };
+        let meta = f.metadata()?;
         let size = meta.len() as i64;
         let mtime = util::system_millis(meta.modified().ok());
         // empreinte bornee a la taille reellement envoyee (journal qui grossit)
-        let hash = index::hash_prefix(&abs, size)?;
+        let hash = index::hash_reader(&mut f, size)?;
+        f.rewind()?;
         let own = lock(&self.memo).mine(rel);
         let choice = own.as_ref().map(|o| o.kept == hash).unwrap_or(false);
         if own.is_some() && !choice {
@@ -774,7 +829,6 @@ impl Engine {
             hash,
             base,
         };
-        let mut f = File::open(&abs)?;
         self.session.send(&h, &mut f)?;
         if choice {
             lock(&self.memo).sent(rel);
@@ -821,6 +875,7 @@ impl Engine {
             if g.stopped {
                 return None;
             }
+            let _w = lock(&self.dir_lock);
             let mut idx = lock(&self.index);
             let mut memo = lock(&self.memo);
             let sup = &self.suppress_upsert;
@@ -1071,7 +1126,11 @@ impl Engine {
             self.drop_pending(&mut g, &rel);
             let mark = lock(&self.memo).take_peer(&rel);
             let choice = mark.filter(|p| p.kept == m.hash);
-            match self.apply_incoming(m, &tmp, &target, &rel, choice, &mut repush) {
+            let applied = {
+                let _w = lock(&self.dir_lock);
+                self.apply_incoming(m, &tmp, &target, &rel, choice, &mut repush)
+            };
+            match applied {
                 Ok(()) => {
                     if choice.is_some() {
                         self.send_mark(OP_RESOLVED_ACK, &rel, m.hash, 0)?;
@@ -1126,7 +1185,11 @@ impl Engine {
                     self.drop_pending(&mut g, &rel);
                     continue;
                 };
-                match self.apply_incoming(&m, &tmp, &target, &rel, choice, &mut repush) {
+                let applied = {
+                    let _w = lock(&self.dir_lock);
+                    self.apply_incoming(&m, &tmp, &target, &rel, choice, &mut repush)
+                };
+                match applied {
                     Ok(()) => {
                         g.pending.remove(&rel);
                         if choice.is_some() {
@@ -1150,8 +1213,8 @@ impl Engine {
         }
     }
 
-    /// Decide du sort d'un fichier recu (deja ecrit dans tmp). Sous le verrou gate.
-    /// Un renvoi de notre version (maitre, plus recent, .syncignore) est rendu dans `repush`.
+    /// Decide du sort d'un fichier recu (deja ecrit dans tmp). Sous le verrou gate
+    /// et le verrou du dossier. Un renvoi de notre version (maitre, plus recent, .syncignore) est rendu dans `repush`.
     fn apply_incoming(
         &self,
         m: &Header,
@@ -1356,6 +1419,7 @@ impl Engine {
             lock(&self.suppress_upsert).remove(rel);
             return Err(ApplyErr::Busy(e));
         }
+        lock(&self.suppress_delete).remove(rel);
         lock(&self.local).insert(rel.to_string(), State::new(hash, 0, 0));
         if rel == IGNORE_REL {
             self.ignore.reload();
@@ -1377,7 +1441,10 @@ impl Engine {
         self.drop_pending(&mut g, &rel);
         let mark = lock(&self.memo).take_peer(&rel);
         let choice = mark.map(|p| p.kept == BASE_ABSENT).unwrap_or(false);
-        self.apply_delete(m, &rel, choice);
+        {
+            let _w = lock(&self.dir_lock);
+            self.apply_delete(m, &rel, choice);
+        }
         if choice {
             let _ = self.send_mark(OP_RESOLVED_ACK, &rel, BASE_ABSENT, 0);
         }

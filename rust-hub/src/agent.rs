@@ -4,6 +4,8 @@
 //!     `disque` ; jamais de bascule automatique ;
 //!   - une session et UN SEUL moteur par dossier (verrou par dossier ; une
 //!     reconnexion du client remplace la session precedente) ;
+//!   - plusieurs clients peuvent partager un dossier du hub : un nom logique par
+//!     client, tous sur le meme chemin (voir `state`) ;
 //!   - changement de canal sans perte (spool garde, lots redeposes, abandon des
 //!     lots seulement quand le lien direct a reconcilie) ;
 //!   - API locale (meme routes que l'agent Java pour le serveur MCP) et routes
@@ -20,13 +22,14 @@ use crate::http::{self, Request, Response};
 use crate::mailbox::{self, Codec, MailboxSession, Options};
 use crate::maj::MajRoutes;
 use crate::session::{Session, TcpSession};
+use crate::state;
 use crate::status::{self, CH_ACTIVE, CH_DOWN, CH_WAITING};
 use crate::store::{DirRelayStore, RelayStore};
 use crate::util;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -51,7 +54,7 @@ pub struct Agent {
     master: bool,
     policy: ConflictPolicy,
     /// Session directe en cours par dossier (une reconnexion la remplace).
-    active: Mutex<HashMap<String, Arc<dyn Session>>>,
+    active: Mutex<HashMap<String, (Arc<dyn Session>, IpAddr)>>,
     /// Un seul moteur par dossier.
     run_locks: HashMap<String, Arc<Mutex<()>>>,
     /// Un seul changement de canal a la fois.
@@ -60,6 +63,7 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(cfg: Config, conf_path: PathBuf, key: Option<Key>, port: u16) -> Arc<Agent> {
+        state::prepare(&cfg.roots);
         let run_locks = cfg
             .roots
             .iter()
@@ -79,8 +83,8 @@ impl Agent {
         })
     }
 
-    fn spool_of(local: &Path) -> PathBuf {
-        local.join(".cotransfert").join("mailbox")
+    fn spool_of(name: &str, local: &Path) -> PathBuf {
+        state::state_dir(name, local).join("mailbox")
     }
 
     /// Bloque indefiniment (ou rend une erreur de demarrage).
@@ -216,20 +220,19 @@ impl Agent {
                     continue;
                 }
             };
-            let peer = sock
-                .peer_addr()
-                .map(|a| a.to_string())
-                .unwrap_or_else(|_| "?".into());
+            let Ok(peer) = sock.peer_addr() else {
+                continue; // deja repartie
+            };
             crate::log!("hub: connexion entrante depuis {peer}");
             let me = Arc::clone(self);
             thread::Builder::new()
                 .name("cotp-session".into())
-                .spawn(move || me.direct_connection(sock, &peer))?;
+                .spawn(move || me.direct_connection(sock, peer))?;
         }
         Ok(())
     }
 
-    fn direct_connection(self: &Arc<Self>, sock: std::net::TcpStream, peer: &str) {
+    fn direct_connection(self: &Arc<Self>, sock: std::net::TcpStream, peer: SocketAddr) {
         let s = match TcpSession::establish(sock, self.key.as_ref(), true) {
             Ok(s) => Arc::new(s),
             Err(e) => {
@@ -284,8 +287,15 @@ impl Agent {
         }
         let session: Arc<dyn Session> = s.clone();
         // une reconnexion remplace la session precedente de ce dossier (connexion morte)
-        if let Some(prev) = lock(&self.active).insert(name.clone(), Arc::clone(&session)) {
+        let previous = lock(&self.active).insert(name.clone(), (Arc::clone(&session), peer.ip()));
+        if let Some((prev, ip)) = previous {
             crate::log!("hub[{name}]: nouvelle connexion du client, l'ancienne session est fermee");
+            if ip != peer.ip() {
+                crate::log!(
+                    "[ATTENTION] hub[{name}]: {ip} puis {} utilisent le meme nom de dossier. Si ce sont deux postes, donner un nom a chacun (root.<Nom>= distincts, meme chemin sur le hub)",
+                    peer.ip()
+                );
+            }
             prev.close();
         }
         let run_lock = Arc::clone(&self.run_locks[&name]);
@@ -293,7 +303,7 @@ impl Agent {
             let _g = lock(&run_lock);
             if lock(&self.active)
                 .get(&name)
-                .map(|a| Arc::ptr_eq(a, &session))
+                .map(|(a, _)| Arc::ptr_eq(a, &session))
                 .unwrap_or(false)
             {
                 status::set_channel_state(&name, "direct", CH_ACTIVE, "");
@@ -313,7 +323,7 @@ impl Agent {
         let mut act = lock(&self.active);
         if act
             .get(&name)
-            .map(|a| Arc::ptr_eq(a, &session))
+            .map(|(a, _)| Arc::ptr_eq(a, &session))
             .unwrap_or(false)
         {
             act.remove(&name);
@@ -350,7 +360,7 @@ impl Agent {
     /// lots, nettoie au mieux nos lots de l'ancien magasin ; note le canal choisi.
     fn prepare_channel(self: &Arc<Self>, name: &str, local: &Path, selected: &str, wait_ms: u64) {
         let _g = lock(&self.switch_lock);
-        let spool = Self::spool_of(local);
+        let spool = Self::spool_of(name, local);
         let prev = Self::recorded_channel(&spool);
         if prev == selected {
             return;
@@ -374,7 +384,7 @@ impl Agent {
         local: &Path,
         s: Arc<dyn Session>,
     ) -> Arc<dyn Session> {
-        let spool = Self::spool_of(local);
+        let spool = Self::spool_of(name, local);
         if !spool.is_dir() || Self::recorded_channel(&spool) == "direct" {
             return s;
         }
@@ -509,7 +519,7 @@ impl Agent {
 
     fn open_batch(&self, name: &str, local: &Path, id: &str) -> io::Result<Arc<MailboxSession>> {
         let store = self.make_store(id, name);
-        let spool = Self::spool_of(local);
+        let spool = Self::spool_of(name, local);
         let codec = self.key.as_ref().map(|k| Codec::new(k, name, "hub"));
         let peer_codec = self.key.as_ref().map(|k| Codec::new(k, name, "client"));
         let (n2, st2) = (name.to_string(), Arc::clone(&store));

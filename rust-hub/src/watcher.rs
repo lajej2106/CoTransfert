@@ -6,15 +6,16 @@
 //! au moment de l'emission, le type final est deduit de l'existence du fichier
 //! (existe -> Upsert, sinon -> Delete). Un dossier cree d'un coup est parcouru
 //! (ses fichiers sont emis). Quand le systeme signale une perte d'evenements,
-//! un rescan est demande au moteur (`take_rescan`).
+//! un rescan est demande au moteur (drapeau `rescan`, propre a chaque moteur :
+//! plusieurs peuvent surveiller le meme dossier).
 
-use notify::{EventKind, RecursiveMode, Watcher as _};
-use std::collections::{HashMap, HashSet};
+use notify::{EventKind, EventKindMask, RecursiveMode, Watcher as _};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,26 +35,6 @@ pub struct Event {
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
 
-fn rescans() -> &'static Mutex<HashSet<PathBuf>> {
-    static R: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// Vrai (une fois) si un rescan de ce dossier a ete demande.
-pub fn take_rescan(root: &Path) -> bool {
-    rescans()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(root)
-}
-
-fn ask_rescan(root: &Path) {
-    rescans()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(root.to_path_buf());
-}
-
 pub struct Watcher {
     _inner: notify::RecommendedWatcher,
     stop: Arc<AtomicBool>,
@@ -70,6 +51,7 @@ type Excl = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 impl Watcher {
     pub fn start(
         root: &Path,
+        rescan: Arc<AtomicBool>,
         excluded: impl Fn(&str) -> bool + Send + Sync + 'static,
         listener: impl Fn(Event) + Send + Sync + 'static,
     ) -> io::Result<Watcher> {
@@ -79,23 +61,27 @@ impl Watcher {
         let stop = Arc::new(AtomicBool::new(false));
 
         let (r2, e2, p2) = (root.clone(), Arc::clone(&excluded), Arc::clone(&pending));
+        // sans les ouvertures en lecture (incluses par defaut) : hacher un fichier
+        // signale le signalerait de nouveau, sans fin
+        let config = notify::Config::default()
+            .with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
+        let on_event = move |res: notify::Result<notify::Event>| match res {
+            Ok(ev) => {
+                if ev.need_rescan() {
+                    rescan.store(true, Ordering::SeqCst);
+                }
+                let created = matches!(ev.kind, EventKind::Create(_));
+                for p in ev.paths {
+                    on_raw(&r2, &e2, &p2, &p, created);
+                }
+            }
+            Err(e) => {
+                crate::log!("watcher: {e} -> rescan");
+                rescan.store(true, Ordering::SeqCst);
+            }
+        };
         let mut inner =
-            notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
-                Ok(ev) => {
-                    if ev.need_rescan() {
-                        ask_rescan(&r2);
-                    }
-                    let created = matches!(ev.kind, EventKind::Create(_));
-                    for p in ev.paths {
-                        on_raw(&r2, &e2, &p2, &p, created);
-                    }
-                }
-                Err(e) => {
-                    crate::log!("watcher: {e} -> rescan");
-                    ask_rescan(&r2);
-                }
-            })
-            .map_err(io::Error::other)?;
+            notify::RecommendedWatcher::new(on_event, config).map_err(io::Error::other)?;
         inner
             .watch(&root, RecursiveMode::Recursive)
             .map_err(io::Error::other)?;
@@ -192,5 +178,36 @@ fn emit_existing(
             Ok(t) if t.is_file() => schedule(pending, p),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_are_seen_and_reads_are_not() {
+        let dir = std::env::temp_dir().join(format!("cot-watch-{}", crate::util::random_u64()));
+        fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = Arc::clone(&seen);
+        let w = Watcher::start(
+            &dir,
+            Arc::new(AtomicBool::new(false)),
+            |_| false,
+            move |ev| {
+                // comme le moteur : lire le fichier signale
+                let _ = fs::read(&ev.abs);
+                s2.lock().unwrap().push(ev.rel);
+            },
+        )
+        .unwrap();
+        fs::write(dir.join("a.txt"), "x").unwrap();
+        thread::sleep(Duration::from_millis(2500));
+        drop(w);
+        let n = seen.lock().unwrap().len();
+        assert!((1..=2).contains(&n), "{n} evenements pour une ecriture");
+        fs::remove_dir_all(&dir).ok();
     }
 }

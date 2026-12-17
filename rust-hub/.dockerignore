@@ -1,0 +1,5 @@
+# Seuls les sources vont au demon Docker (jamais de configuration ni de secret)
+*
+!Cargo.toml
+!Cargo.lock
+!src
