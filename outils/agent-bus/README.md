@@ -17,9 +17,12 @@ dossier peut etre relaye entre deux clients (voir `rust-hub/README.md`,
 « Plusieurs clients sur un meme dossier »). Sur le lien direct la reponse
 arrive en quelques secondes ; sur un canal par lots, au rythme des lots.
 
-`agent-bus.sh` (Linux, macOS ; requiert `openssl`) et `agent-bus.ps1`
-(Windows PowerShell 5.1) utilisent le meme format : les deux postes peuvent
-etre sur des systemes differents.
+`agent-bus.sh` (Linux, macOS ; requiert `openssl`, et `jq` sur le poste B
+pour l'affichage en direct de Claude Code) et `agent-bus.ps1` (Windows
+PowerShell 5.1) utilisent le meme format : les deux postes peuvent etre sur des
+systemes differents. Le terminal interactif (`chat`), l'affichage en direct et
+l'interruption n'existent pour l'instant que dans `agent-bus.sh` ; avec un
+runner `agent-bus.ps1`, `ask` et `chat` recoivent la reponse complete a la fin.
 
 ## A lire avant de l'utiliser
 
@@ -78,7 +81,34 @@ Poste B (celui qui execute) :
 powershell -ExecutionPolicy Bypass -File agent-bus.ps1 run -Bus C:\work\AgentBus -Work C:\work\MonProjet
 ```
 
-Poste A (celui qui demande) :
+Poste A (celui qui demande), en terminal interactif :
+
+```text
+$ ./agent-bus.sh chat --bus ~/sync/AgentBus
+> Lance les tests et corrige ce qui echoue
+● Bash(npm test)
+  ⎿  3 passing, 1 failing ...
+● Read(src/parser.js)
+● Edit(src/parser.js)
+Le test echouait parce que ...
+> Ajoute un test pour ce cas
+...
+```
+
+Chaque etape de l'agent (texte, outil appele, resultat) s'affiche des qu'elle
+arrive sur le poste A : quelques secondes sur le lien direct. La session de
+l'agent continue d'un prompt a l'autre. Dans `chat` :
+
+- **Entree** envoie ; une ligne finie par `\` continue sur la suivante ;
+- **Ctrl-C** pendant une reponse demande a l'autre poste d'**interrompre**
+  l'agent (demande signee) ; un deuxieme Ctrl-C cesse d'attendre ;
+- `/new` (nouvelle session), `/session` (session en cours), `/exit`.
+
+Les permissions de l'agent ne se demandent pas en cours de route comme dans
+Claude Code : ce que l'agent a le droit de faire est fixe au lancement du
+runner (`--tools`, `--permission-mode`).
+
+Pour un script, `ask` envoie un seul prompt :
 
 ```sh
 ./agent-bus.sh ask --bus ~/sync/AgentBus "Lance les tests et corrige ce qui echoue"
@@ -87,7 +117,8 @@ Poste A (celui qui demande) :
 git diff | ./agent-bus.sh ask --bus ~/sync/AgentBus                                    # entree standard
 ```
 
-`ask` attend la reponse, l'affiche, puis retire son prompt de `inbox/`. Une
+`ask` attend la reponse, l'affiche (en direct si la sortie est un terminal),
+puis retire son prompt de `inbox/`. Ctrl-C interrompt l'agent, comme dans `chat`. Une
 fois le prompt retire, le runner retire la reponse de `outbox/` : le bus se
 vide tout seul. Le code de sortie de `ask` est celui de l'agent.
 `AGENT_BUS=DIR` remplace `--bus` sur les deux postes.
@@ -102,23 +133,28 @@ vide tout seul. Le code de sortie de `ask` est celui de l'agent.
 | `--no-wait` | depose le prompt, affiche son id et rend la main |
 | `--keep` | laisse le prompt (et donc la reponse) dans le bus |
 | `--timeout S` | abandonne l'attente apres S secondes (code 124) |
+| `--live`, `--no-live` | force ou coupe l'affichage en direct (par defaut : si la sortie est un terminal) |
+
+`chat` accepte `--bus`, `--key`, `-c`, `--resume` et `--timeout`.
 
 | `run` | |
 |---|---|
 | `--work DIR` | dossier ou l'agent travaille (obligatoire) |
 | `--tools LISTE` | outils autorises pour Claude Code, `--allowedTools` (defaut `Read,Grep,Glob,Edit,Write`, ou `AGENT_BUS_TOOLS`) |
 | `--permission-mode M` | mode de permission de Claude Code (defaut `acceptEdits`) |
-| `--agent-cmd CMD` | autre agent : commande lancee par `sh -c` (`cmd /c` sous Windows), prompt sur l'entree standard, variables `AGENT_BUS_ID` et `AGENT_BUS_SESSION` |
+| `--agent-cmd CMD` | autre agent : commande lancee par `sh -c` (`cmd /c` sous Windows), prompt sur l'entree standard, variables `AGENT_BUS_ID` et `AGENT_BUS_SESSION` ; sa sortie part en direct, ligne a ligne |
 | `--timeout S` | arrete l'agent apres S secondes (defaut 3600, 0 = sans limite) |
 | `--max-age S` | refuse les prompts signes il y a plus de S secondes (defaut 86400) |
 | `--interval S` | delai entre deux lectures de `inbox/` (defaut 2) |
+| `--no-live` | n'ecrit pas de flux en direct (sans `jq`, il est coupe d'office pour Claude Code) |
 | `--once` | traite ce qui attend puis s'arrete |
 
 Sous Windows, les memes options s'ecrivent `-Work`, `-Tools`, `-AgentCmd`, etc.
 
 Avec Claude Code, le runner lance `claude -p` dans `--work` : `--session-id`
-pour une nouvelle session, `--resume` pour une suite. La reponse contient la
-sortie standard puis la sortie d'erreur de l'agent.
+pour une nouvelle session, `--resume` pour une suite, et
+`--output-format stream-json` pour le direct. La reponse finale contient le
+dernier texte de l'agent puis sa sortie d'erreur.
 
 ### Codes de sortie de `ask`
 
@@ -128,6 +164,8 @@ sortie standard puis la sortie d'erreur de l'agent.
 | 2 | erreur d'usage (option, cle, dossier) |
 | 3 | prompt refuse par le runner, ou reponse dont la signature est fausse |
 | 124 | `--timeout` atteint |
+| 130 | attente abandonnee (deuxieme Ctrl-C) |
+| 143 | agent interrompu a la demande (Ctrl-C) |
 
 ## Format et garanties
 
@@ -135,7 +173,9 @@ Dossier bus :
 
 ```text
 inbox/<id>.md         prompt, ecrit par A seulement
+inbox/<id>.cancel     demande d'interruption signee, ecrite par A
 outbox/<id>.running   B a commence (indicatif, non signe)
+outbox/<id>.stream    flux en direct, chaque ligne signee, ecrit par B
 outbox/<id>.md        reponse, ecrite par B seulement
 outbox/<id>.rejected  motif d'un refus (indicatif, non signe)
 ```
@@ -149,7 +189,7 @@ contenu signe, octet pour octet, en fins de ligne LF :
 ```text
 sig: <HMAC-SHA256 hexadecimal de tout ce qui suit>
 cotransfert-agent-bus: 1
-kind: prompt            (ou result)
+kind: prompt            (ou result, cancel)
 id: 20260101-120000-1a2b3c4d
 ts: 1767268800          (secondes Unix)
 session:                (uuid de la session de l'agent, vide = nouvelle)
@@ -157,6 +197,19 @@ exit:                   (code de l'agent, reponses seulement)
 
 <contenu>
 ```
+
+Le flux en direct a une ligne par etape, signee a part :
+
+```text
+<HMAC-SHA256 de "stream\n<id>\n<n>\n<texte>"> <n> <texte>
+```
+
+Le poste A n'affiche une ligne qu'une fois sa signature verifiee, et dans
+l'ordre (`n` = 1, 2, ...) : une ligne ajoutee, retiree ou deplacee par un tiers
+arrete l'affichage en direct, et `ask` montre alors la reponse finale verifiee.
+Les caracteres de controle (sequences d'echappement comprises) sont retires
+avant affichage : la sortie de l'agent ne peut pas piloter le terminal du
+poste A. Une demande d'interruption non signee est ignoree.
 
 Ce que verifie le runner avant d'executer :
 

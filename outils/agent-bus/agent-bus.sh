@@ -3,7 +3,8 @@
 #  CoTransfert - agent-bus : faire executer un prompt d'agent IA sur un autre
 #  poste, a travers un dossier synchronise par CoTransfert.
 #
-#    poste A :  agent-bus.sh ask --bus DIR "prompt"    depose un prompt signe
+#    poste A :  agent-bus.sh chat --bus DIR            terminal interactif, en direct
+#               agent-bus.sh ask --bus DIR "prompt"    un prompt, une reponse (scripts)
 #    poste B :  agent-bus.sh run --bus DIR --work DIR  execute, signe la reponse
 #               agent-bus.sh keygen                    cree la cle (un poste)
 #
@@ -11,7 +12,8 @@
 #  postes seulement : ni le hub ni le canal ne peuvent injecter un prompt ou
 #  falsifier une reponse. La cle ne doit JAMAIS etre dans le dossier synchronise.
 #  Equivalent Windows : agent-bus.ps1 (meme format, interoperable).
-#  Requis : sh POSIX, openssl. Voir README.md.
+#  Requis : sh POSIX, openssl ; jq sur le poste B pour l'affichage en direct
+#  de Claude Code. Voir README.md.
 # ============================================================================
 set -u
 umask 077
@@ -83,6 +85,8 @@ seal() { # $1 kind $2 id $3 session $4 exit $5 fichier-contenu $6 fichier-sortie
     { printf 'sig: %s\n' "$(hmac "$TMPD/seal")"; cat "$TMPD/seal"; } > "$6"
 }
 
+hmac_stdin() { openssl dgst -sha256 -mac HMAC -macopt "hexkey:$KEY" -r | cut -d' ' -f1; }
+
 hdr() { sed -n '/^$/q;p' "$TMPD/body" | sed -n "s/^$1: //p" | head -n 1; }
 
 # Verifie un message ; contenu -> $TMPD/content, entetes -> H_TS H_SESSION H_EXIT.
@@ -130,29 +134,156 @@ cmd_keygen() {
     fi
 }
 
-# --- ask (poste A) --------------------------------------------------------------
 
-cmd_ask() {
-    bus=${AGENT_BUS:-} key=$CONF_DIR/key session= wait=1 keep= timeout=0 file=
-    while [ $# -gt 0 ]; do case $1 in
-        --bus) need_arg $# "$1"; bus=$2; shift 2 ;;
-        --key) need_arg $# "$1"; key=$2; shift 2 ;;
-        --resume) need_arg $# "$1"; session=$2; shift 2 ;;
-        -c|--continue) shift
-            session=$(cat "$CONF_DIR/last-session" 2>/dev/null) || die "aucune session precedente" ;;
-        -f|--file) need_arg $# "$1"; file=$2; shift 2 ;;
-        --no-wait) wait=; shift ;;
-        --keep) keep=1; shift ;;
-        --timeout) need_arg $# "$1"; timeout=$2; shift 2 ;;
-        --) shift; break ;;
-        -*) die "option inconnue : $1" ;;
-        *) break ;;
-    esac; done
+# --- Flux en direct ---------------------------------------------------------------
+# outbox/<id>.stream : une ligne par evenement de l'agent, chacune signee :
+#   <hmac de "stream\n<id>\n<n>\n<texte>"> <n> <texte>
+# Le poste A n'affiche une ligne qu'une fois verifiee, et dans l'ordre (n = 1, 2...).
+
+stream_sig() { printf 'stream\n%s\n%s\n%s' "$1" "$2" "$3" | hmac_stdin; }
+
+stream_writer() { # $1 id, $2 fichier : lignes de texte -> enregistrements signes, a la suite
+    n=0
+    [ -f "$2" ] && n=$(wc -l < "$2" | tr -d ' ')
+    while IFS= read -r l || [ -n "$l" ]; do
+        l=$(printf '%s' "$l" | tr -d '\r')
+        n=$((n + 1))
+        printf '%s %s %s\n' "$(stream_sig "$1" "$n" "$l")" "$n" "$l" >> "$2"
+    done
+}
+
+# Sortie stream-json de Claude Code -> lignes lisibles, facon Claude Code.
+JQ_RENDER='
+def short: tostring | gsub("[\r\n\t]+"; " ") | if length > 160 then .[0:160] + " ..." else . end;
+def arg: (.command // .file_path // .pattern // .path // .url // .query // .description // .) | short;
+fromjson? |
+if .type == "assistant" then
+    (.message.content[]? |
+     if .type == "text" then .text + "\n"
+     elif .type == "tool_use" then "● " + .name + "(" + (.input | arg) + ")"
+     else empty end)
+elif .type == "user" then
+    (.message.content[]? | select(type == "object" and .type == "tool_result") |
+     "  ⎿  " + ((.content | if type == "array" then map(.text? // "") | join(" ") else tostring end) | short)
+     + (if .is_error then "  (erreur)" else "" end))
+elif .type == "result" and (.is_error // false) then "erreur : " + ((.result // .subtype) | tostring)
+else empty end'
+
+# Affichage sur le terminal : retire les caracteres de controle (sequences
+# d'echappement comprises) venus de l'autre poste.
+sanitize() { tr -d '\000-\010\013-\037\177'; }
+
+nap() { sleep 0.3 2>/dev/null || sleep 1; }
+
+# --- ask / chat (poste A) -----------------------------------------------------------
+
+ask_send() { # $TMPD/prompt -> inbox/<id>.md ; fixe id
+    mkdir -p "$bus/inbox" "$bus/outbox"
+    id=$(new_id)
+    seal prompt "$id" "$session" "" "$TMPD/prompt" "$bus/inbox/$id.$TMPEXT"
+    mv -f "$bus/inbox/$id.$TMPEXT" "$bus/inbox/$id.md" || die "depot impossible"
+}
+
+ask_cancel() { # demande signee d'interruption
+    [ -e "$bus/inbox/$id.cancel" ] && return 0
+    seal cancel "$id" "" "" /dev/null "$bus/inbox/$id.cancel.$TMPEXT" &&
+        mv -f "$bus/inbox/$id.cancel.$TMPEXT" "$bus/inbox/$id.cancel"
+}
+
+ask_clean() { [ -n "$keep" ] || rm -f "$bus/inbox/$id.md" "$bus/inbox/$id.cancel"; }
+
+show_stream() { # affiche les nouvelles lignes verifiees de outbox/<id>.stream
+    f=$bus/outbox/$id.stream
+    [ -f "$f" ] && [ -z "$stream_bad" ] || return 0
+    tail -n +$((shown + 1)) "$f" > "$TMPD/st" 2>/dev/null || return 0
+    while IFS= read -r rec; do          # une derniere ligne incomplete n'est pas lue
+        s=${rec%% *}; rest=${rec#* }; n=${rest%% *}; text=${rest#* }
+        [ "$n" = "$((shown + 1))" ] || break
+        if [ "$s" != "$(stream_sig "$id" "$n" "$text")" ]; then
+            stream_fail=$((stream_fail + 1))
+            if [ "$stream_fail" -ge 3 ]; then
+                stream_bad=1
+                echo "$PROG: FLUX REJETE (signature invalide) : affichage en direct arrete" >&2
+            fi
+            break
+        fi
+        stream_fail=0
+        printf '%s\n' "$text" | sanitize
+        shown=$n
+    done < "$TMPD/st"
+}
+
+ask_wait() { # attend la reponse de $id ; code de retour = code de l'agent
+    start=$(date +%s) seen= shown=0 stream_bad= stream_fail=0 INTR=0 asked=
+    while :; do
+        [ -n "$live" ] && show_stream
+        [ -f "$bus/outbox/$id.md" ] && break
+        if [ -f "$bus/outbox/$id.rejected" ]; then
+            echo "$PROG: prompt refuse par l'autre poste : $(head -c 300 "$bus/outbox/$id.rejected" | sanitize)" >&2
+            ask_clean; return 3
+        fi
+        if [ -z "$seen" ] && [ "$shown" -eq 0 ] && [ -f "$bus/outbox/$id.running" ]; then
+            seen=1; echo "pris en charge par l'autre poste..." >&2
+        fi
+        if [ "$INTR" -ge 2 ]; then
+            echo "$PROG: attente abandonnee (l'agent tourne peut-etre encore sur l'autre poste)" >&2
+            return 130
+        fi
+        if [ "$INTR" -ge 1 ] && [ -z "$asked" ]; then
+            asked=1; ask_cancel
+            echo "interruption demandee a l'autre poste (Ctrl-C encore : ne plus attendre)" >&2
+        fi
+        if [ "$timeout" -gt 0 ] && [ $(( $(date +%s) - start )) -ge "$timeout" ]; then
+            echo "$PROG: pas de reponse apres ${timeout}s (le prompt reste dans inbox/)" >&2
+            return 124
+        fi
+        nap
+    done
+    [ -n "$live" ] && show_stream
+    if ! open_msg "$bus/outbox/$id.md" result "$id"; then
+        echo "$PROG: REPONSE REJETEE ($REASON) : elle n'a pas ete produite par l'autre poste" >&2
+        return 3
+    fi
+    if [ "$shown" -eq 0 ] || [ -n "$stream_bad" ]; then
+        if [ -t 1 ]; then sanitize < "$TMPD/content"; else cat "$TMPD/content"; fi
+    fi                                      # sinon : deja affiche en direct
+    if valid_uuid "$H_SESSION"; then
+        session=$H_SESSION
+        printf '%s\n' "$session" > "$CONF_DIR/last-session"
+    fi
+    ask_clean
+    case "$H_EXIT" in ''|*[!0-9]*) return 1 ;; *) return "$H_EXIT" ;; esac
+}
+
+ask_checks() {
     [ -n "$bus" ] || die "--bus DIR (ou AGENT_BUS) est requis"
     [ -d "$bus" ] || die "dossier bus introuvable : $bus"
     load_key "$key" "$bus"
     [ -z "$session" ] || valid_uuid "$session" || die "session invalide : $session"
     case "$timeout" in *[!0-9]*|'') die "--timeout : nombre de secondes attendu" ;; esac
+}
+
+last_session() { cat "$CONF_DIR/last-session" 2>/dev/null || die "aucune session precedente"; }
+
+cmd_ask() {
+    bus=${AGENT_BUS:-} key=$CONF_DIR/key session= wait=1 keep= timeout=0 file= live=
+    [ -t 1 ] && live=1
+    while [ $# -gt 0 ]; do case $1 in
+        --bus) need_arg $# "$1"; bus=$2; shift 2 ;;
+        --key) need_arg $# "$1"; key=$2; shift 2 ;;
+        --resume) need_arg $# "$1"; session=$2; shift 2 ;;
+        -c|--continue) shift; session=$(last_session) || exit 2 ;;
+        -f|--file) need_arg $# "$1"; file=$2; shift 2 ;;
+        --no-wait) wait=; shift ;;
+        --keep) keep=1; shift ;;
+        --timeout) need_arg $# "$1"; timeout=$2; shift 2 ;;
+        --live) live=1; shift ;;
+        --no-live) live=; shift ;;
+        --) shift; break ;;
+        -*) die "option inconnue : $1" ;;
+        *) break ;;
+    esac; done
+    ask_checks
 
     if [ -n "$file" ]; then cp -- "$file" "$TMPD/prompt" || die "lecture impossible : $file"
     elif [ $# -gt 0 ]; then printf '%s\n' "$*" > "$TMPD/prompt"
@@ -160,56 +291,112 @@ cmd_ask() {
     else die "aucun prompt (argument, --file ou entree standard)"; fi
     [ -s "$TMPD/prompt" ] || die "prompt vide"
 
-    mkdir -p "$bus/inbox" "$bus/outbox"
-    id=$(new_id)
-    seal prompt "$id" "$session" "" "$TMPD/prompt" "$bus/inbox/$id.$TMPEXT"
-    mv -f "$bus/inbox/$id.$TMPEXT" "$bus/inbox/$id.md" || die "depot impossible"
+    ask_send
     echo "prompt $id depose${session:+ (session $session)}" >&2
     if [ -z "$wait" ]; then printf '%s\n' "$id"; return 0; fi
+    trap 'INTR=$((INTR + 1))' INT
+    ask_wait; rc=$?
+    [ -n "$session" ] && echo "session $session (suite : $PROG ask -c ...)" >&2
+    exit "$rc"
+}
 
-    start=$(date +%s) seen=
+cmd_chat() {
+    bus=${AGENT_BUS:-} key=$CONF_DIR/key session= keep= timeout=0 live=1
+    while [ $# -gt 0 ]; do case $1 in
+        --bus) need_arg $# "$1"; bus=$2; shift 2 ;;
+        --key) need_arg $# "$1"; key=$2; shift 2 ;;
+        --resume) need_arg $# "$1"; session=$2; shift 2 ;;
+        -c|--continue) shift; session=$(last_session) || exit 2 ;;
+        --timeout) need_arg $# "$1"; timeout=$2; shift 2 ;;
+        *) die "option inconnue : $1" ;;
+    esac; done
+    ask_checks
+    [ -t 0 ] || die "chat est interactif (pour un script : $PROG ask)"
+
+    echo "agent-bus chat - $bus${session:+ - session $session}"
+    echo "Entree envoie (ligne finie par \\ : a suivre), /new nouvelle session, /session, /exit."
+    echo "Ctrl-C pendant une reponse : interrompt l'agent sur l'autre poste."
     while :; do
-        if [ -f "$bus/outbox/$id.md" ]; then break; fi
-        if [ -f "$bus/outbox/$id.rejected" ]; then
-            echo "$PROG: prompt refuse par l'autre poste : $(head -c 300 "$bus/outbox/$id.rejected")" >&2
-            [ -n "$keep" ] || rm -f "$bus/inbox/$id.md"
-            exit 3
-        fi
-        if [ -z "$seen" ] && [ -f "$bus/outbox/$id.running" ]; then
-            seen=1; echo "pris en charge par l'autre poste..." >&2
-        fi
-        if [ "$timeout" -gt 0 ] && [ $(( $(date +%s) - start )) -ge "$timeout" ]; then
-            echo "$PROG: pas de reponse apres ${timeout}s (le prompt reste dans inbox/)" >&2
-            exit 124
-        fi
-        sleep 1
+        trap 'echo; exit 130' INT
+        printf '\n> '
+        IFS= read -r line || { echo; break; }
+        buf=
+        while :; do
+            case "$line" in
+                *\\) buf="$buf${line%\\}
+"; printf '  '; IFS= read -r line || break ;;
+                *) buf="$buf$line"; break ;;
+            esac
+        done
+        case "$buf" in
+            '') continue ;;
+            /exit|/quit) break ;;
+            /new) session=; echo "nouvelle session au prochain prompt"; continue ;;
+            /session) echo "session : ${session:-nouvelle}"; continue ;;
+        esac
+        printf '%s\n' "$buf" > "$TMPD/prompt"
+        ask_send
+        echo
+        INTR=0; trap 'INTR=$((INTR + 1))' INT
+        ask_wait; rc=$?
+        [ "$rc" -eq 0 ] || echo "(code $rc)" >&2
     done
-
-    if ! open_msg "$bus/outbox/$id.md" result "$id"; then
-        echo "$PROG: REPONSE REJETEE ($REASON) : elle n'a pas ete produite par l'autre poste" >&2
-        exit 3
-    fi
-    cat "$TMPD/content"
-    if valid_uuid "$H_SESSION"; then
-        printf '%s\n' "$H_SESSION" > "$CONF_DIR/last-session"
-        echo "session $H_SESSION (suite : $PROG ask -c ...)" >&2
-    fi
-    [ -n "$keep" ] || rm -f "$bus/inbox/$id.md"
-    case "$H_EXIT" in ''|*[!0-9]*) exit 1 ;; *) exit "$H_EXIT" ;; esac
 }
 
 # --- run (poste B) --------------------------------------------------------------
 
-run_agent() { # $1 fichier prompt, $2 session, $3 nouvelle session (1 ou vide)
+run_agent() { # $1 fichier prompt, $2 session, $3 nouvelle session (1 ou vide) ; -> $TMPD/out, RC
     to=
     if [ "$timeout" -gt 0 ] && command -v timeout >/dev/null 2>&1; then to="timeout $timeout"; fi
+    if [ -n "$3" ]; then sflag=--session-id; else sflag=--resume; fi
+    st=$bus/outbox/$id.stream
+    rm -f "$TMPD/rc" "$TMPD/pid" "$TMPD/out" "$TMPD/raw" "$TMPD/err" "$TMPD/shown"
     if [ -n "$agent_cmd" ]; then
-        (cd -- "$work" && AGENT_BUS_ID=$id AGENT_BUS_SESSION=$2 $to sh -c "$agent_cmd") < "$1"
+        # Autre agent : sa sortie (standard + erreur) part en direct, ligne a ligne.
+        (
+            { (cd -- "$work" && AGENT_BUS_ID=$id AGENT_BUS_SESSION=$2 exec $to sh -c "$agent_cmd") < "$1" 2>&1 &
+              echo $! > "$TMPD/pid"; wait $!; echo $? > "$TMPD/rc"; } |
+            tee "$TMPD/out" | stream_writer "$id" "$st"
+        ) &
+    elif [ -n "$live" ]; then
+        (
+            { (cd -- "$work" && exec $to claude -p "$sflag" "$2" --permission-mode "$mode" \
+                  --allowedTools "$tools" --output-format stream-json --verbose) < "$1" 2> "$TMPD/err" &
+              echo $! > "$TMPD/pid"; wait $!; echo $? > "$TMPD/rc"; } |
+            tee "$TMPD/raw" | jq -R -r --unbuffered "$JQ_RENDER" 2>/dev/null |
+            tee "$TMPD/shown" | stream_writer "$id" "$st"
+        ) &
     else
-        if [ -n "$3" ]; then sflag=--session-id; else sflag=--resume; fi
-        (cd -- "$work" && $to claude -p "$sflag" "$2" --permission-mode "$mode" \
-            --allowedTools "$tools") < "$1"
+        (
+            (cd -- "$work" && exec $to claude -p "$sflag" "$2" --permission-mode "$mode" \
+                --allowedTools "$tools") < "$1" > "$TMPD/out" 2>&1 &
+            echo $! > "$TMPD/pid"; wait $!; echo $? > "$TMPD/rc"
+        ) &
     fi
+    job=$! cancelled=
+    while kill -0 "$job" 2>/dev/null; do
+        if [ -z "$cancelled" ] && [ -f "$bus/inbox/$id.cancel" ]; then
+            if open_msg "$bus/inbox/$id.cancel" cancel "$id"; then
+                cancelled=1; log "interruption demandee par l'autre poste : $id"
+                [ -f "$TMPD/pid" ] && kill -TERM "$(cat "$TMPD/pid")" 2>/dev/null
+            else
+                cancelled=ignored; log "demande d'interruption ignoree ($REASON) : $id"
+            fi
+        fi
+        sleep 1
+    done
+    wait "$job"
+    RC=$(cat "$TMPD/rc" 2>/dev/null); case "$RC" in ''|*[!0-9]*) RC=1 ;; esac
+    if [ -z "$agent_cmd" ] && [ -n "$live" ]; then
+        # Reponse signee : le texte final de l'agent, puis sa sortie d'erreur.
+        jq -R -r 'fromjson? | select(.type == "result") | .result // empty' "$TMPD/raw" > "$TMPD/out" 2>/dev/null
+        [ -s "$TMPD/out" ] || cp "$TMPD/shown" "$TMPD/out" 2>/dev/null
+        if [ -s "$TMPD/err" ]; then
+            cat "$TMPD/err" >> "$TMPD/out"
+            stream_writer "$id" "$st" < "$TMPD/err"     # visible aussi en direct
+        fi
+    fi
+    [ -f "$TMPD/out" ] || : > "$TMPD/out"
 }
 
 mark_done() { printf '%s\n' "$1" >> "$STATE/done"; }
@@ -237,16 +424,15 @@ handle() { # $1 fichier, $2 id
     : > "$bus/outbox/$id.running"
     cp "$TMPD/content" "$TMPD/prompt"
     log "execution $id (session $session)"
-    run_agent "$TMPD/prompt" "$session" "$fresh" > "$TMPD/out" 2>&1
-    code=$?
-    seal result "$id" "$session" "$code" "$TMPD/out" "$bus/outbox/$id.$TMPEXT"
+    run_agent "$TMPD/prompt" "$session" "$fresh"
+    seal result "$id" "$session" "$RC" "$TMPD/out" "$bus/outbox/$id.$TMPEXT"
     mv -f "$bus/outbox/$id.$TMPEXT" "$bus/outbox/$id.md"
     rm -f "$bus/outbox/$id.running"
-    log "termine $id (code $code)"
+    log "termine $id (code $RC)"
 }
 
 purge() { # reponses lues : le poste A a retire son prompt
-    for f in "$bus"/outbox/*.md "$bus"/outbox/*.rejected; do
+    for f in "$bus"/outbox/*.md "$bus"/outbox/*.rejected "$bus"/outbox/*.stream "$bus"/outbox/*.running; do
         [ -f "$f" ] || continue
         b=$(basename -- "$f"); i=${b%.*}
         [ -e "$bus/inbox/$i.md" ] && continue
@@ -257,7 +443,7 @@ purge() { # reponses lues : le poste A a retire son prompt
 cmd_run() {
     bus=${AGENT_BUS:-} work= key=$CONF_DIR/key agent_cmd=
     tools=${AGENT_BUS_TOOLS:-Read,Grep,Glob,Edit,Write} mode=acceptEdits
-    max_age=86400 timeout=3600 once= interval=2
+    max_age=86400 timeout=3600 once= interval=2 live=auto
     while [ $# -gt 0 ]; do case $1 in
         --bus) need_arg $# "$1"; bus=$2; shift 2 ;;
         --work) need_arg $# "$1"; work=$2; shift 2 ;;
@@ -268,6 +454,7 @@ cmd_run() {
         --max-age) need_arg $# "$1"; max_age=$2; shift 2 ;;
         --timeout) need_arg $# "$1"; timeout=$2; shift 2 ;;
         --interval) need_arg $# "$1"; interval=$2; shift 2 ;;
+        --no-live) live=; shift ;;
         --once) once=1; shift ;;
         *) die "option inconnue : $1" ;;
     esac; done
@@ -281,6 +468,9 @@ cmd_run() {
     done
     case "$mode" in bypassPermissions) die "--permission-mode bypassPermissions est refuse" ;; esac
     if [ -z "$agent_cmd" ]; then command -v claude >/dev/null 2>&1 || die "claude introuvable (ou --agent-cmd)"; fi
+    if [ "$live" = auto ]; then
+        if command -v jq >/dev/null 2>&1; then live=1; else live=; fi
+    fi
     load_key "$key" "$bus"
 
     STATE=$STATE_ROOT/$(printf '%s' "$(abs_dir "$bus")" | cksum | cut -d' ' -f1)
@@ -297,7 +487,10 @@ cmd_run() {
     echo $$ > "$LOCK/pid"
 
     log "runner pret : bus=$bus travail=$work${agent_cmd:+ agent=$agent_cmd}"
-    [ -z "$agent_cmd" ] && log "outils autorises : $tools (mode $mode)"
+    if [ -z "$agent_cmd" ]; then
+        log "outils autorises : $tools (mode $mode)"
+        [ -n "$live" ] || log "affichage en direct desactive (jq absent ou --no-live)"
+    fi
     while :; do
         for p in "$bus"/inbox/*.md; do
             [ -f "$p" ] || continue
@@ -315,9 +508,12 @@ usage() {
     cat >&2 <<EOF
 Usage :
   $PROG keygen [--key FICHIER] [--import] [--force]
-  $PROG ask    --bus DIR [-c | --resume SESSION] [--file F | "prompt"] [--no-wait] [--keep] [--timeout S]
+  $PROG chat   --bus DIR [-c | --resume SESSION] [--timeout S]
+  $PROG ask    --bus DIR [-c | --resume SESSION] [--file F | "prompt"]
+               [--no-wait] [--keep] [--timeout S] [--live | --no-live]
   $PROG run    --bus DIR --work DIR [--tools LISTE] [--permission-mode MODE]
-               [--agent-cmd CMD] [--timeout S] [--max-age S] [--interval S] [--once]
+               [--agent-cmd CMD] [--timeout S] [--max-age S] [--interval S]
+               [--no-live] [--once]
 Cle par defaut : $CONF_DIR/key   (AGENT_BUS=DIR remplace --bus)
 EOF
     exit 2
@@ -327,6 +523,7 @@ EOF
 sub=$1; shift
 case "$sub" in
     keygen) cmd_keygen "$@" ;;
+    chat)   cmd_chat "$@" ;;
     ask)    cmd_ask "$@" ;;
     run)    cmd_run "$@" ;;
     -h|--help|help) usage ;;
