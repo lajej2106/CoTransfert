@@ -831,6 +831,11 @@ jar sont re‑téléchargés depuis le hub au démarrage si une nouvelle version
 publiée. Avec `CoTransfert.cmd`, le jar se met à jour par le canal de transfert
 (« Mise à jour de l'autre poste » ci-dessus) ; le script lui-même, non.
 
+**Agent IA sur l'autre poste** : `outils/agent-bus/` se sert d'un dossier
+synchronisé comme boîte aux lettres : un poste dépose un prompt signé (HMAC), l'autre
+le fait exécuter par un agent (Claude Code ou autre) et renvoie la réponse signée.
+Voir [`outils/agent-bus/README.md`](outils/agent-bus/README.md).
+
 **Mesure de débit** : `--role hub --bench` côté hub, puis `--role client --bench
 --gib 8` côté client (ou `outils\cotransfert-client.ps1 -Hub <ip-hub>`). Ni la
 mesure de débit, ni la valise (`--export` / `--import`), ni `--new-secret`
@@ -1053,6 +1058,7 @@ outils/                         # anciens lanceurs, usage avance
   run-hub-sync.ps1              #   lanceur HUB : sert le jar + lance l'agent maitre
   run-client-sync.ps1           #   lanceur CLIENT : auto-update + lance l'agent esclave
   cotransfert-client.ps1 / .cmd #   lanceurs client de mesure de debit (bench)
+  agent-bus/                    #   prompt d'agent IA execute sur l'autre poste (sh + ps1, signe HMAC)
 cotransfert.conf                # config locale par poste (non versionnee)
 cotransfert.log                 # journal de l'agent (non versionne)
 ```
