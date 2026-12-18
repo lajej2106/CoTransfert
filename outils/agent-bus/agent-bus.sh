@@ -3,10 +3,14 @@
 #  CoTransfert - agent-bus : faire executer un prompt d'agent IA sur un autre
 #  poste, a travers un dossier synchronise par CoTransfert.
 #
-#    poste A :  agent-bus.sh chat --bus DIR            terminal interactif, en direct
-#               agent-bus.sh ask --bus DIR "prompt"    un prompt, une reponse (scripts)
-#    poste B :  agent-bus.sh run --bus DIR --work DIR  execute, signe la reponse
-#               agent-bus.sh keygen                    cree la cle (un poste)
+#    poste A :  agent-bus.sh chat                terminal interactif, en direct
+#               agent-bus.sh ask "prompt"         un prompt, une reponse (scripts)
+#    poste B :  agent-bus.sh run --work DIR       execute, signe la reponse
+#               agent-bus.sh keygen               cree la cle (un poste)
+#
+#  Le bus est TOUJOURS <dossier du projet>/.agent-bus, dans le dossier
+#  synchronise. Sur le poste A, il est cherche en remontant depuis le dossier
+#  courant (comme .git), ou donne par --work.
 #
 #  Prompts ET reponses sont signes (HMAC-SHA256) avec une cle connue des deux
 #  postes seulement : ni le hub ni le canal ne peuvent injecter un prompt ou
@@ -23,6 +27,7 @@ PROG=$(basename -- "$0")
 CONF_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/cotransfert-agent-bus
 STATE_ROOT=${XDG_STATE_HOME:-$HOME/.local/state}/cotransfert-agent-bus
 TMPEXT=abtmp          # suffixe des fichiers en cours d'ecriture (exclu par .syncignore)
+BUS_NAME=.agent-bus   # le bus : toujours <dossier du projet>/.agent-bus
 
 die()  { echo "$PROG: $*" >&2; exit 2; }
 log()  { echo "$(date '+%H:%M:%S') $*" >&2; }
@@ -255,9 +260,35 @@ ask_wait() { # attend la reponse de $id ; code de retour = code de l'agent
     case "$H_EXIT" in ''|*[!0-9]*) return 1 ;; *) return "$H_EXIT" ;; esac
 }
 
+find_work() { # premier dossier contenant .agent-bus, en remontant depuis le dossier courant
+    d=$(pwd -P)
+    while :; do
+        [ -d "$d/$BUS_NAME" ] && { printf '%s\n' "$d"; return 0; }
+        [ "$d" = / ] && return 1
+        d=$(dirname -- "$d")
+    done
+}
+
+set_bus() { # $1 = dossier du projet (vide : recherche) -> work, bus
+    if [ -n "$1" ]; then
+        work=$(abs_dir "$1")
+        [ -n "$work" ] || die "dossier du projet introuvable : $1"
+    else
+        work=$(find_work) || die "aucun dossier $BUS_NAME ici ni au-dessus : lancer depuis le dossier du projet, ou --work DIR"
+    fi
+    bus=$work/$BUS_NAME
+    mkdir -p "$bus/inbox" "$bus/outbox" || die "impossible de creer $bus"
+    [ -f "$bus/.gitignore" ] || printf '*\n' > "$bus/.gitignore"     # hors de git, lui compris
+    si=$work/.cotransfert/.syncignore
+    if [ -f "$si" ] && ! grep -q 'abtmp' "$si"; then
+        log "attention : ajouter la ligne *.abtmp a $si (fichiers en cours d'ecriture)"
+    fi
+}
+
+no_bus_opt() { die "--bus n'existe plus : le bus est toujours <projet>/$BUS_NAME (--work DIR)"; }
+
 ask_checks() {
-    [ -n "$bus" ] || die "--bus DIR (ou AGENT_BUS) est requis"
-    [ -d "$bus" ] || die "dossier bus introuvable : $bus"
+    set_bus "$wopt"
     load_key "$key" "$bus"
     [ -z "$session" ] || valid_uuid "$session" || die "session invalide : $session"
     case "$timeout" in *[!0-9]*|'') die "--timeout : nombre de secondes attendu" ;; esac
@@ -266,10 +297,11 @@ ask_checks() {
 last_session() { cat "$CONF_DIR/last-session" 2>/dev/null || die "aucune session precedente"; }
 
 cmd_ask() {
-    bus=${AGENT_BUS:-} key=$CONF_DIR/key session= wait=1 keep= timeout=0 file= live=
+    wopt= key=$CONF_DIR/key session= wait=1 keep= timeout=0 file= live=
     [ -t 1 ] && live=1
     while [ $# -gt 0 ]; do case $1 in
-        --bus) need_arg $# "$1"; bus=$2; shift 2 ;;
+        --work) need_arg $# "$1"; wopt=$2; shift 2 ;;
+        --bus) no_bus_opt ;;
         --key) need_arg $# "$1"; key=$2; shift 2 ;;
         --resume) need_arg $# "$1"; session=$2; shift 2 ;;
         -c|--continue) shift; session=$(last_session) || exit 2 ;;
@@ -301,9 +333,10 @@ cmd_ask() {
 }
 
 cmd_chat() {
-    bus=${AGENT_BUS:-} key=$CONF_DIR/key session= keep= timeout=0 live=1
+    wopt= key=$CONF_DIR/key session= keep= timeout=0 live=1
     while [ $# -gt 0 ]; do case $1 in
-        --bus) need_arg $# "$1"; bus=$2; shift 2 ;;
+        --work) need_arg $# "$1"; wopt=$2; shift 2 ;;
+        --bus) no_bus_opt ;;
         --key) need_arg $# "$1"; key=$2; shift 2 ;;
         --resume) need_arg $# "$1"; session=$2; shift 2 ;;
         -c|--continue) shift; session=$(last_session) || exit 2 ;;
@@ -313,7 +346,7 @@ cmd_chat() {
     ask_checks
     [ -t 0 ] || die "chat est interactif (pour un script : $PROG ask)"
 
-    echo "agent-bus chat - $bus${session:+ - session $session}"
+    echo "agent-bus chat - $work${session:+ - session $session}"
     echo "Entree envoie (ligne finie par \\ : a suivre), /new nouvelle session, /session, /exit."
     echo "Ctrl-C pendant une reponse : interrompt l'agent sur l'autre poste."
     while :; do
@@ -361,7 +394,8 @@ run_agent() { # $1 fichier prompt, $2 session, $3 nouvelle session (1 ou vide) ;
     elif [ -n "$live" ]; then
         (
             { (cd -- "$work" && exec $to claude -p "$sflag" "$2" --permission-mode "$mode" \
-                  --allowedTools "$tools" --output-format stream-json --verbose) < "$1" 2> "$TMPD/err" &
+                  --allowedTools "$tools" --disallowedTools "Read(./$BUS_NAME/**)" "Edit(./$BUS_NAME/**)" \
+                  "Read(/$kdir/**)" "Edit(/$kdir/**)" --output-format stream-json --verbose) < "$1" 2> "$TMPD/err" &
               echo $! > "$TMPD/pid"; wait $!; echo $? > "$TMPD/rc"; } |
             tee "$TMPD/raw" | jq -R -r --unbuffered "$JQ_RENDER" 2>/dev/null |
             tee "$TMPD/shown" | stream_writer "$id" "$st"
@@ -369,7 +403,8 @@ run_agent() { # $1 fichier prompt, $2 session, $3 nouvelle session (1 ou vide) ;
     else
         (
             (cd -- "$work" && exec $to claude -p "$sflag" "$2" --permission-mode "$mode" \
-                --allowedTools "$tools") < "$1" > "$TMPD/out" 2>&1 &
+                --allowedTools "$tools" --disallowedTools "Read(./$BUS_NAME/**)" "Edit(./$BUS_NAME/**)" \
+                "Read(/$kdir/**)" "Edit(/$kdir/**)") < "$1" > "$TMPD/out" 2>&1 &
             echo $! > "$TMPD/pid"; wait $!; echo $? > "$TMPD/rc"
         ) &
     fi
@@ -441,11 +476,11 @@ purge() { # reponses lues : le poste A a retire son prompt
 }
 
 cmd_run() {
-    bus=${AGENT_BUS:-} work= key=$CONF_DIR/key agent_cmd=
+    work= key=$CONF_DIR/key agent_cmd=
     tools=${AGENT_BUS_TOOLS:-Read,Grep,Glob,Edit,Write} mode=acceptEdits
     max_age=86400 timeout=3600 once= interval=2 live=auto
     while [ $# -gt 0 ]; do case $1 in
-        --bus) need_arg $# "$1"; bus=$2; shift 2 ;;
+        --bus) no_bus_opt ;;
         --work) need_arg $# "$1"; work=$2; shift 2 ;;
         --key) need_arg $# "$1"; key=$2; shift 2 ;;
         --tools) need_arg $# "$1"; tools=$2; shift 2 ;;
@@ -458,11 +493,7 @@ cmd_run() {
         --once) once=1; shift ;;
         *) die "option inconnue : $1" ;;
     esac; done
-    [ -n "$bus" ] || die "--bus DIR (ou AGENT_BUS) est requis"
-    [ -d "$bus" ] || die "dossier bus introuvable : $bus"
-    [ -n "$work" ] || die "--work DIR (dossier ou l'agent travaille) est requis"
-    work=$(abs_dir "$work") || die "dossier de travail introuvable"
-    [ -n "$work" ] || die "dossier de travail introuvable"
+    [ -n "$work" ] || die "--work DIR (dossier du projet, ou l'agent travaille) est requis"
     for v in "$max_age" "$timeout" "$interval"; do
         case "$v" in ''|*[!0-9]*) die "nombre de secondes attendu : $v" ;; esac
     done
@@ -471,7 +502,11 @@ cmd_run() {
     if [ "$live" = auto ]; then
         if command -v jq >/dev/null 2>&1; then live=1; else live=; fi
     fi
+    set_bus "$work"
     load_key "$key" "$bus"
+    # L'agent travaille dans le projet, a cote du bus : il n'a le droit ni de
+    # lire ou modifier le bus, ni de lire la cle.
+    kdir=$(abs_dir "$(dirname -- "$key")")
 
     STATE=$STATE_ROOT/$(printf '%s' "$(abs_dir "$bus")" | cksum | cut -d' ' -f1)
     mkdir -p "$STATE" "$bus/inbox" "$bus/outbox"
@@ -486,7 +521,7 @@ cmd_run() {
     LOCK=$STATE/run.lock
     echo $$ > "$LOCK/pid"
 
-    log "runner pret : bus=$bus travail=$work${agent_cmd:+ agent=$agent_cmd}"
+    log "runner pret : projet=$work (bus $BUS_NAME)${agent_cmd:+ agent=$agent_cmd}"
     if [ -z "$agent_cmd" ]; then
         log "outils autorises : $tools (mode $mode)"
         [ -n "$live" ] || log "affichage en direct desactive (jq absent ou --no-live)"
@@ -508,13 +543,15 @@ usage() {
     cat >&2 <<EOF
 Usage :
   $PROG keygen [--key FICHIER] [--import] [--force]
-  $PROG chat   --bus DIR [-c | --resume SESSION] [--timeout S]
-  $PROG ask    --bus DIR [-c | --resume SESSION] [--file F | "prompt"]
+  $PROG chat   [--work DIR] [-c | --resume SESSION] [--timeout S]
+  $PROG ask    [--work DIR] [-c | --resume SESSION] [--file F | "prompt"]
                [--no-wait] [--keep] [--timeout S] [--live | --no-live]
-  $PROG run    --bus DIR --work DIR [--tools LISTE] [--permission-mode MODE]
+  $PROG run    --work DIR [--tools LISTE] [--permission-mode MODE]
                [--agent-cmd CMD] [--timeout S] [--max-age S] [--interval S]
                [--no-live] [--once]
-Cle par defaut : $CONF_DIR/key   (AGENT_BUS=DIR remplace --bus)
+Bus : toujours <projet>/$BUS_NAME ; ask et chat le cherchent en remontant
+depuis le dossier courant si --work n'est pas donne.
+Cle par defaut : $CONF_DIR/key
 EOF
     exit 2
 }

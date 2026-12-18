@@ -1,7 +1,8 @@
 # agent-bus : faire executer un agent IA sur l'autre poste
 
-`agent-bus` se sert d'un dossier synchronise par CoTransfert comme d'une boite
-aux lettres : le poste A depose un prompt, le poste B le fait executer par un
+`agent-bus` se sert du dossier du projet, deja synchronise par CoTransfert,
+comme d'une boite aux lettres : le bus est **toujours** son sous-dossier
+`.agent-bus/` : le poste A depose un prompt, le poste B le fait executer par un
 agent (Claude Code par defaut, ou toute commande qui lit un prompt sur son
 entree standard) et depose la reponse.
 
@@ -30,6 +31,10 @@ runner `agent-bus.ps1`, `ask` et `chat` recoivent la reponse complete a la fin.
   dans `inbox/`. Restreindre les outils de l'agent (`--tools`), le faire tourner
   sous un compte dedie ou dans un conteneur, et lui donner un dossier de travail
   qui ne contient rien d'autre que le projet. `bypassPermissions` est refuse.
+- **L'agent travaille a cote du bus.** Avec Claude Code, le runner lui interdit
+  de lire ou modifier `.agent-bus/` et de lire le dossier de la cle
+  (`--disallowedTools`). Un outil `Bash` large (`--tools Bash`) passerait outre :
+  n'autoriser que des commandes precises (`Bash(npm test:*)`).
 - **Le hub voit tout en clair** : les fichiers synchronises sont sur son disque.
   C'est pour cela que prompts et reponses sont signes avec une cle que **seuls
   A et B** connaissent. Le hub (ou quiconque ecrit dans le dossier) ne peut ni
@@ -43,8 +48,11 @@ runner `agent-bus.ps1`, `ask` et `chat` recoivent la reponse complete a la fin.
 
 ## Mise en place
 
-1. **Un dossier bus** dans un dossier synchronise, par exemple
-   `C:\work\AgentBus` (ou un sous-dossier d'un dossier deja synchronise).
+1. **Le projet** est un dossier deja synchronise par CoTransfert (par exemple
+   `~/work/MonProjet` sur un poste, `C:\work\MonProjet` sur l'autre). Le bus
+   est toujours `<projet>/.agent-bus/` : le runner le cree au premier
+   lancement, avec un `.gitignore` qui le tient hors de git ; il arrive sur
+   l'autre poste par la synchronisation. Il n'y a rien a regler.
 2. **Exclure les fichiers en cours d'ecriture** : ajouter cette ligne dans
    `<dossier synchronise>/.cotransfert/.syncignore` :
 
@@ -73,18 +81,19 @@ runner `agent-bus.ps1`, `ask` et `chat` recoivent la reponse complete a la fin.
 Poste B (celui qui execute) :
 
 ```sh
-./agent-bus.sh run --bus ~/sync/AgentBus --work ~/work/MonProjet \
+./agent-bus.sh run --work ~/work/MonProjet \
     --tools "Read,Grep,Glob,Edit,Write,Bash(npm test:*)"
 ```
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File agent-bus.ps1 run -Bus C:\work\AgentBus -Work C:\work\MonProjet
+powershell -ExecutionPolicy Bypass -File agent-bus.ps1 run -Work C:\work\MonProjet
 ```
 
 Poste A (celui qui demande), en terminal interactif :
 
 ```text
-$ ./agent-bus.sh chat --bus ~/sync/AgentBus
+$ cd ~/work/MonProjet          # ou un de ses sous-dossiers
+$ ./agent-bus.sh chat
 > Lance les tests et corrige ce qui echoue
 ● Bash(npm test)
   ⎿  3 passing, 1 failing ...
@@ -115,7 +124,7 @@ conversation defile en haut, la saisie reste en bas, une ligne d'etat dit ou en
 est l'autre poste (envoye, en cours, interruption demandee).
 
 ```sh
-./agent-bus-tui.py --bus ~/sync/AgentBus          # ou AGENT_BUS=... ; -c, --resume, --timeout
+cd ~/work/MonProjet && agent-bus-tui.py          # ou --work DIR ; -c, --resume, --timeout
 ```
 
 Python 3.8 ou plus, bibliotheque standard seulement (`curses` : Linux, macOS,
@@ -138,17 +147,23 @@ d'interruption signes, caracteres de controle retires avant affichage.
 Pour un script, `ask` envoie un seul prompt :
 
 ```sh
-./agent-bus.sh ask --bus ~/sync/AgentBus "Lance les tests et corrige ce qui echoue"
-./agent-bus.sh ask --bus ~/sync/AgentBus -c "Maintenant, ajoute un test pour ce cas"   # meme session
-./agent-bus.sh ask --bus ~/sync/AgentBus --file consigne.md
-git diff | ./agent-bus.sh ask --bus ~/sync/AgentBus                                    # entree standard
+cd ~/work/MonProjet
+agent-bus.sh ask "Lance les tests et corrige ce qui echoue"
+agent-bus.sh ask -c "Maintenant, ajoute un test pour ce cas"      # meme session
+agent-bus.sh ask --file consigne.md
+git diff | agent-bus.sh ask                                       # entree standard
+agent-bus.sh ask --work ~/work/MonProjet "..."                    # depuis ailleurs
 ```
 
 `ask` attend la reponse, l'affiche (en direct si la sortie est un terminal),
 puis retire son prompt de `inbox/`. Ctrl-C interrompt l'agent, comme dans `chat`. Une
 fois le prompt retire, le runner retire la reponse de `outbox/` : le bus se
 vide tout seul. Le code de sortie de `ask` est celui de l'agent.
-`AGENT_BUS=DIR` remplace `--bus` sur les deux postes.
+
+Ou est le bus : sur le poste B, `<--work>/.agent-bus`. Sur le poste A, `ask`,
+`chat` et `agent-bus-tui.py` cherchent `.agent-bus` dans le dossier courant puis
+en remontant (comme git cherche `.git`) ; `--work DIR` le donne directement.
+L'ancienne option `--bus` est refusee.
 
 ### Options
 
@@ -158,15 +173,16 @@ vide tout seul. Le code de sortie de `ask` est celui de l'agent.
 | `--resume SESSION` | reprend une session donnee |
 | `--file F` | prompt lu dans un fichier |
 | `--no-wait` | depose le prompt, affiche son id et rend la main |
+| `--work DIR` | dossier du projet (defaut : recherche de `.agent-bus` en remontant) |
 | `--keep` | laisse le prompt (et donc la reponse) dans le bus |
 | `--timeout S` | abandonne l'attente apres S secondes (code 124) |
 | `--live`, `--no-live` | force ou coupe l'affichage en direct (par defaut : si la sortie est un terminal) |
 
-`chat` accepte `--bus`, `--key`, `-c`, `--resume` et `--timeout`.
+`chat` accepte `--work`, `--key`, `-c`, `--resume` et `--timeout`.
 
 | `run` | |
 |---|---|
-| `--work DIR` | dossier ou l'agent travaille (obligatoire) |
+| `--work DIR` | dossier du projet, ou l'agent travaille (obligatoire) ; le bus est `DIR/.agent-bus` |
 | `--tools LISTE` | outils autorises pour Claude Code, `--allowedTools` (defaut `Read,Grep,Glob,Edit,Write`, ou `AGENT_BUS_TOOLS`) |
 | `--permission-mode M` | mode de permission de Claude Code (defaut `acceptEdits`) |
 | `--agent-cmd CMD` | autre agent : commande lancee par `sh -c` (`cmd /c` sous Windows), prompt sur l'entree standard, variables `AGENT_BUS_ID` et `AGENT_BUS_SESSION` ; sa sortie part en direct, ligne a ligne |
@@ -196,9 +212,10 @@ dernier texte de l'agent puis sa sortie d'erreur.
 
 ## Format et garanties
 
-Dossier bus :
+Dossier bus (`<projet>/.agent-bus/`) :
 
 ```text
+.gitignore            "*" : le bus reste hors de git
 inbox/<id>.md         prompt, ecrit par A seulement
 inbox/<id>.cancel     demande d'interruption signee, ecrite par A
 outbox/<id>.running   B a commence (indicatif, non signe)

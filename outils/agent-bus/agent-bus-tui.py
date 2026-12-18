@@ -3,8 +3,11 @@
 #  CoTransfert - agent-bus-tui : terminal plein ecran (facon Claude Code) pour
 #  piloter, depuis le poste A, l'agent IA qui tourne sur le poste B.
 #
-#    poste B :  agent-bus.sh run --bus DIR --work DIR   (inchange)
-#    poste A :  agent-bus-tui.py --bus DIR [-c | --resume SESSION]
+#    poste B :  agent-bus.sh run --work DIR             (inchange)
+#    poste A :  agent-bus-tui.py [--work DIR] [-c | --resume SESSION]
+#
+#  Le bus est toujours <dossier du projet>/.agent-bus ; sans --work, il est
+#  cherche en remontant depuis le dossier courant (comme .git).
 #
 #  Meme format que agent-bus.sh : prompts, reponses, flux en direct et demandes
 #  d'interruption signes HMAC-SHA256 avec la cle partagee (jamais dans le
@@ -25,6 +28,7 @@ import unicodedata
 
 VERSION = "1"
 TMPEXT = ".abtmp"
+BUS_NAME = ".agent-bus"
 CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
                         "cotransfert-agent-bus")
 POLL = 0.3                  # lecture du bus (s)
@@ -56,6 +60,38 @@ def load_key(path, bus):
     if not re.fullmatch(r"[0-9a-fA-F]{64,}", hexkey) or len(hexkey) % 2:
         raise BusError("cle invalide (64 caracteres hexadecimaux minimum) : %s" % path)
     return bytes.fromhex(hexkey)
+
+
+def find_work(start):
+    d = os.path.realpath(start)
+    while True:
+        if os.path.isdir(os.path.join(d, BUS_NAME)):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def open_bus(work_opt):
+    """-> (dossier du projet, dossier du bus), bus cree au besoin."""
+    if work_opt:
+        work = os.path.realpath(work_opt)
+        if not os.path.isdir(work):
+            raise BusError("dossier du projet introuvable : %s" % work_opt)
+    else:
+        work = find_work(os.getcwd())
+        if not work:
+            raise BusError("aucun dossier %s ici ni au-dessus : lancer depuis le dossier du projet, "
+                           "ou --work DIR" % BUS_NAME)
+    bus = os.path.join(work, BUS_NAME)
+    for d in ("inbox", "outbox"):
+        os.makedirs(os.path.join(bus, d), exist_ok=True)
+    gi = os.path.join(bus, ".gitignore")
+    if not os.path.exists(gi):
+        with open(gi, "w") as f:
+            f.write("*\n")                 # hors de git, lui compris
+    return work, bus
 
 
 class Bus:
@@ -330,7 +366,7 @@ class App:
         }
         self._term("\x1b[?2004h")       # collage encadre : un collage multi-ligne n'envoie rien
 
-        self.add("info", "agent-bus : %s" % bus.path)
+        self.add("info", "agent-bus : %s" % os.path.dirname(bus.path))
         self.add("dim", "session %s" % (session if session else "nouvelle (creee au premier prompt)"))
         self.add("dim", "/help pour l'aide - Echap interrompt l'agent - Ctrl-C deux fois pour quitter")
         self.add("blank", "")
@@ -733,7 +769,8 @@ class App:
 
         # en-tete
         sess = self.session[:8] if self.session else "nouvelle"
-        head = " agent-bus  %s  session %s " % (self.bus.path.replace(os.path.expanduser("~"), "~", 1), sess)
+        proj = os.path.dirname(self.bus.path).replace(os.path.expanduser("~"), "~", 1)
+        head = " agent-bus  %s  session %s " % (proj, sess)
         self.put(0, 0, head.ljust(w), self.C["head"])
 
         # transcription
@@ -794,18 +831,22 @@ class App:
 
 def main():
     ap = argparse.ArgumentParser(description="Terminal plein ecran pour agent-bus (poste A).")
-    ap.add_argument("--bus", default=os.environ.get("AGENT_BUS", ""), help="dossier bus (ou AGENT_BUS)")
+    ap.add_argument("--work", default="", help="dossier du projet (defaut : recherche de .agent-bus "
+                                               "en remontant depuis le dossier courant)")
     ap.add_argument("--key", default=os.path.join(CONF_DIR, "key"), help="fichier cle")
     ap.add_argument("-c", "--continue", dest="cont", action="store_true", help="reprend la derniere session")
     ap.add_argument("--resume", default="", help="reprend une session donnee")
     ap.add_argument("--timeout", type=int, default=0, help="abandonne l'attente apres S secondes")
     a = ap.parse_args()
     try:
-        if not a.bus:
-            raise BusError("--bus DIR (ou AGENT_BUS) est requis")
-        if not os.path.isdir(a.bus):
-            raise BusError("dossier bus introuvable : %s" % a.bus)
-        bus = Bus(os.path.abspath(a.bus), load_key(a.key, a.bus))
+        work, path = open_bus(a.work)
+        bus = Bus(path, load_key(a.key, path))
+        si = os.path.join(work, ".cotransfert", ".syncignore")
+        if os.path.isfile(si):
+            with open(si, errors="replace") as f:
+                if "abtmp" not in f.read():
+                    print("agent-bus-tui: attention : ajouter la ligne *.abtmp a %s" % si, file=sys.stderr)
+                    time.sleep(2)
         session = a.resume
         if a.cont:
             try:

@@ -4,11 +4,13 @@
 #  Equivalent Windows PowerShell 5.1 de agent-bus.sh (meme format de message :
 #  un poste Windows et un poste Linux/macOS se comprennent).
 #
-#    poste A :  agent-bus.ps1 ask -Bus DIR "prompt"     depose un prompt signe
-#    poste B :  agent-bus.ps1 run -Bus DIR -Work DIR    execute, signe la reponse
+#    poste A :  agent-bus.ps1 ask "prompt"              depose un prompt signe
+#    poste B :  agent-bus.ps1 run -Work DIR             execute, signe la reponse
 #               agent-bus.ps1 keygen                    cree la cle (un poste)
 #  Lancement :
-#    powershell -ExecutionPolicy Bypass -File agent-bus.ps1 ask -Bus C:\work\AgentBus "prompt"
+#    powershell -ExecutionPolicy Bypass -File agent-bus.ps1 ask -Work C:\work\MonProjet "prompt"
+#  Le bus est TOUJOURS <dossier du projet>\.agent-bus ; sans -Work, ask le
+#  cherche en remontant depuis le dossier courant (comme .git).
 #
 #  Prompts ET reponses sont signes (HMAC-SHA256) avec une cle connue des deux
 #  postes seulement : ni le hub ni le canal ne peuvent injecter un prompt ou
@@ -16,7 +18,7 @@
 # ============================================================================
 param(
     [Parameter(Position = 0)][string]$Command = "",
-    [string]$Bus = $env:AGENT_BUS,
+    [string]$Bus = "",              # n'existe plus : le bus est toujours <projet>\.agent-bus
     [string]$Work = "",
     [string]$Key = "",
     [string]$Resume = "",
@@ -41,6 +43,7 @@ $ErrorActionPreference = "Stop"
 
 $Version = "1"
 $TmpExt = "abtmp"
+$BusName = ".agent-bus"
 $ConfDir = Join-Path $env:APPDATA "cotransfert-agent-bus"
 $StateRoot = Join-Path $env:LOCALAPPDATA "cotransfert-agent-bus"
 if (-not $Key) { $Key = Join-Path $ConfDir "key" }
@@ -146,10 +149,41 @@ function Open-Msg([string]$path, [string]$kind, [string]$id) {
     return $r
 }
 
-function Require-Bus {
-    if (-not $Bus) { Die "-Bus DIR (ou AGENT_BUS) est requis" }
-    if (-not (Test-Path -LiteralPath $Bus -PathType Container)) { Die "dossier bus introuvable : $Bus" }
-    $script:Bus = Get-FullPath $Bus
+# Le bus : toujours <dossier du projet>\.agent-bus (cree au besoin, hors de git).
+function Set-Bus([string]$w) {
+    if ($Bus) { Die "-Bus n'existe plus : le bus est toujours <projet>\$BusName (-Work DIR)" }
+    if ($w) {
+        if (-not (Test-Path -LiteralPath $w -PathType Container)) { Die "dossier du projet introuvable : $w" }
+        $w = Get-FullPath $w
+    } else {
+        $d = (Get-Location -PSProvider FileSystem).ProviderPath
+        $w = $null
+        while ($d) {
+            if (Test-Path -LiteralPath (Join-Path $d $BusName) -PathType Container) { $w = Get-FullPath $d; break }
+            $parent = Split-Path -Parent $d
+            if (-not $parent -or $parent -eq $d) { break }
+            $d = $parent
+        }
+        if (-not $w) { Die "aucun dossier $BusName ici ni au-dessus : lancer depuis le dossier du projet, ou -Work DIR" }
+    }
+    $script:Work = $w
+    $script:Bus = Join-Path $w $BusName
+    foreach ($d in @((Join-Path $script:Bus "inbox"), (Join-Path $script:Bus "outbox"))) {
+        if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d | Out-Null }
+    }
+    $gi = Join-Path $script:Bus ".gitignore"
+    if (-not (Test-Path -LiteralPath $gi)) { [IO.File]::WriteAllBytes($gi, [Text.Encoding]::ASCII.GetBytes("*`n")) }
+    $si = Join-Path $w ".cotransfert\.syncignore"
+    if ((Test-Path -LiteralPath $si) -and -not (Select-String -LiteralPath $si -Pattern "abtmp" -SimpleMatch -Quiet)) {
+        Log "attention : ajouter la ligne *.abtmp a $si (fichiers en cours d'ecriture)"
+    }
+}
+
+# Chemin absolu Windows -> forme des regles de permission de Claude Code (//c/Users/...).
+function ConvertTo-RulePath([string]$p) {
+    $p = (Get-FullPath $p) -replace '\\', '/'
+    if ($p -match '^([A-Za-z]):(.*)$') { $p = "/" + $Matches[1].ToLowerInvariant() + $Matches[2] }
+    return "/" + $p
 }
 
 # --- keygen ---------------------------------------------------------------------
@@ -177,7 +211,7 @@ function Invoke-Keygen {
 # --- ask (poste A) --------------------------------------------------------------
 
 function Invoke-Ask {
-    Require-Bus
+    Set-Bus $Work
     Read-Key $Key $Bus
     $session = $Resume
     if ($Continue) {
@@ -250,7 +284,10 @@ function Invoke-Agent([string]$promptFile, [string]$id, [string]$session, [bool]
         $env:AGENT_BUS_ID = $id; $env:AGENT_BUS_SESSION = $session
     } else {
         $sflag = if ($fresh) { "--session-id" } else { "--resume" }
-        $cargs = @("-p", $sflag, $session, "--permission-mode", $PermissionMode, "--allowedTools", $Tools)
+        # L'agent travaille a cote du bus : ni le bus ni la cle ne lui sont accessibles.
+        $kr = ConvertTo-RulePath (Split-Path -Parent (Get-FullPath $Key))
+        $cargs = @("-p", $sflag, $session, "--permission-mode", $PermissionMode, "--allowedTools", $Tools,
+                   "--disallowedTools", "Read(./$BusName/**)", "Edit(./$BusName/**)", "Read($kr/**)", "Edit($kr/**)")
         $joined = ($cargs | ForEach-Object { Quote-Arg $_ }) -join " "
         if ($script:ClaudePath -match '\.(cmd|bat)$') {
             $exe = $env:ComSpec
@@ -328,10 +365,8 @@ function Invoke-Purge {   # reponses lues : le poste A a retire son prompt
 }
 
 function Invoke-Run {
-    Require-Bus
-    if (-not $Work) { Die "-Work DIR (dossier ou l'agent travaille) est requis" }
-    if (-not (Test-Path -LiteralPath $Work -PathType Container)) { Die "dossier de travail introuvable : $Work" }
-    $script:Work = Get-FullPath $Work
+    if (-not $Work) { Die "-Work DIR (dossier du projet, ou l'agent travaille) est requis" }
+    Set-Bus $Work
     if ($PermissionMode -eq "bypassPermissions") { Die "-PermissionMode bypassPermissions est refuse" }
     $script:RunTimeout = if ($Timeout -lt 0) { 3600 } else { $Timeout }
     if (-not $AgentCmd) {
@@ -361,7 +396,7 @@ function Invoke-Run {
     }
 
     $agentInfo = if ($AgentCmd) { " agent=$AgentCmd" } else { "" }
-    Log "runner pret : bus=$Bus travail=$Work$agentInfo"
+    Log "runner pret : projet=$Work (bus $BusName)$agentInfo"
     if (-not $AgentCmd) { Log "outils autorises : $Tools (mode $PermissionMode)" }
     while ($true) {
         foreach ($f in @(Get-ChildItem -LiteralPath $script:Inbox -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
@@ -378,10 +413,11 @@ function Invoke-Run {
 function Show-Usage {
     Say "Usage :"
     Say "  agent-bus.ps1 keygen [-Key FICHIER] [-Import] [-Force]"
-    Say "  agent-bus.ps1 ask    -Bus DIR [-c | -Resume SESSION] [-File F | ""prompt""] [-NoWait] [-Keep] [-Timeout S]"
-    Say "  agent-bus.ps1 run    -Bus DIR -Work DIR [-Tools LISTE] [-PermissionMode MODE]"
+    Say "  agent-bus.ps1 ask    [-Work DIR] [-c | -Resume SESSION] [-File F | ""prompt""] [-NoWait] [-Keep] [-Timeout S]"
+    Say "  agent-bus.ps1 run    -Work DIR [-Tools LISTE] [-PermissionMode MODE]"
     Say "                       [-AgentCmd CMD] [-Timeout S] [-MaxAge S] [-Interval S] [-Once]"
-    Say "Cle par defaut : $ConfDir\key   (AGENT_BUS=DIR remplace -Bus)"
+    Say "Bus : toujours <projet>\$BusName ; sans -Work, ask le cherche en remontant depuis le dossier courant."
+    Say "Cle par defaut : $ConfDir\key"
     exit 2
 }
 
