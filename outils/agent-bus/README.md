@@ -108,6 +108,33 @@ Les permissions de l'agent ne se demandent pas en cours de route comme dans
 Claude Code : ce que l'agent a le droit de faire est fixe au lancement du
 runner (`--tools`, `--permission-mode`).
 
+### Terminal plein ecran : `agent-bus-tui.py`
+
+Sur le poste A, le meme usage en plein ecran, facon Claude Code : la
+conversation defile en haut, la saisie reste en bas, une ligne d'etat dit ou en
+est l'autre poste (envoye, en cours, interruption demandee).
+
+```sh
+./agent-bus-tui.py --bus ~/sync/AgentBus          # ou AGENT_BUS=... ; -c, --resume, --timeout
+```
+
+Python 3.8 ou plus, bibliotheque standard seulement (`curses` : Linux, macOS,
+WSL ; pas Windows natif). Le runner du poste B ne change pas.
+
+| Touche | Effet |
+|---|---|
+| Entree | envoie (pendant une reponse : mis en file, part ensuite) |
+| Alt-Entree, Ctrl-J | nouvelle ligne ; un collage multi-ligne reste dans la saisie |
+| Echap, Ctrl-C | pendant une reponse : interrompt l'agent ; Ctrl-C encore : ne plus attendre |
+| Haut / Bas | historique des prompts |
+| PgPrec / PgSuiv | defile la conversation |
+| Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-K, Ctrl-W | debut, fin, effacer avant, apres, mot precedent |
+| Ctrl-C deux fois, Ctrl-D | quitter (un prompt en cours est interrompu) |
+
+Commandes : `/new`, `/resume <session>`, `/session`, `/clear`, `/help`, `/exit`.
+Memes verifications que `agent-bus.sh` : flux, reponses et demandes
+d'interruption signes, caracteres de controle retires avant affichage.
+
 Pour un script, `ask` envoie un seul prompt :
 
 ```sh
