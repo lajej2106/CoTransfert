@@ -118,6 +118,16 @@ cotransfert-hub --new-secret                                  # genere un secret
   changement de reglage (code 75) ou un incident. Sous Linux, un service
   **utilisateur** systemd est fourni (`packaging/cotransfert-hub.service`).
 
+### Gros dossiers sous Linux (limite inotify)
+
+La surveillance demande un `watch` par sous-dossier **et par client**. Si le
+systeme en accorde moins (`cat /proc/sys/fs/inotify/max_user_watches`, souvent
+8192 sur un NAS), le journal indique « dossier parcouru regulierement » : le hub
+compare alors dates et tailles toutes les 5 s au moins (davantage si le parcours
+est long). Rien n'est perdu, les changements passent seulement un peu plus tard.
+Pour retrouver l'envoi immediat, l'administrateur de la machine peut relever la
+limite : `sysctl fs.inotify.max_user_watches=524288`.
+
 ### En conteneur
 
 `docker build -t cotransfert-hub rust-hub` construit une image du hub seul

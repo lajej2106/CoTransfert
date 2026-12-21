@@ -14,6 +14,7 @@ JAR="$JAVA_OUT/cotransfert.jar"
 WORK="${WORK:-$(mktemp -d /tmp/cot-e2e.XXXXXX)}"
 HUB="${HUB_BIN:-}"
 PORT="${PORT:-47777}"
+WEB_PORT="${WEB_PORT:-47791}"
 FAILS=0
 PIDS=()
 
@@ -34,11 +35,12 @@ gone() { [ ! -e "$1" ]; }
 has()  { [ -f "$1" ] && grep -q -- "$2" "$1"; }
 copies() { find "$1" -name "*.conflict-peer-*" -not -path "*/.cotransfert/*" | wc -l; }
 copies_is() { [ "$(copies "$1")" -eq "$2" ]; }
-api() { curl -s -H 'Host: 127.0.0.1:47791' "http://127.0.0.1:47791$1"; }
-api_post() { curl -s -H 'Content-Type: application/json' -H 'X-CoTransfert: 1' -d "$2" "http://127.0.0.1:47791$1"; }
+copy_has() { grep -rqs --include="*.conflict-peer-*" -- "$2" "$1"; }
+api() { curl -s -H "Host: 127.0.0.1:$WEB_PORT" "http://127.0.0.1:$WEB_PORT$1"; }
+api_post() { curl -s -H 'Content-Type: application/json' -H 'X-CoTransfert: 1' -d "$2" "http://127.0.0.1:$WEB_PORT$1"; }
 
 start_hub() { # <conf>
-  "$HUB" --config "$1" --port "$PORT" --web-port 47791 --no-supervise >"$WORK/hub.out" 2>&1 & PIDS+=($!)
+  "$HUB" --config "$1" --port "$PORT" --web-port $WEB_PORT --no-supervise >"$WORK/hub.out" 2>&1 & PIDS+=($!)
   sleep 0.5
 }
 start_client() { # <conf> [args...]
@@ -112,6 +114,13 @@ conflict_scenario() { # <canal> <delai> [args client...]
   wait_for "$T" gone "$WORK/cli/A/live-hub.txt" && ok "suppression hors session propagee" || ko "suppression hors session"
   local n; n=$(api /api/conflicts | grep -o '"count":[0-9]*' | cut -d: -f2)
   [ "${n:-0}" = "1" ] && ok "API /api/conflicts : 1 conflit" || ko "API conflits ($n)"
+  # le client continue d'ecrire : la copie suit sa derniere version, sans s'accumuler
+  for i in 2 3; do
+    echo "version client $i" > "$WORK/cli/A/common.txt"
+    wait_for "$T" copy_has "$WORK/hub/A" "version client $i" || ko "version client $i non gardee"
+  done
+  sleep 1
+  copies_is "$WORK/hub/A" 1 && ok "une seule copie, la derniere version du client" || ko "copies accumulees"
   local r; r=$(api_post /api/conflicts/resolve '{"all":true,"root":"A","keep":"mine"}')
   echo "$r" | grep -q '"ok":true' && ok "resolution par l'API" || ko "resolution API : $r"
   copies_is "$WORK/hub/A" 0 && ok "copie retiree sur le hub" || ko "copie hub restante"
@@ -214,6 +223,32 @@ all_gone() { gone "$WORK/hub/A/$1" && gone "$WORK/cli/A/$1" && gone "$WORK/poste
 no_copies() { copies_is "$WORK/hub/A" 0 && copies_is "$WORK/cli/A" 0 && copies_is "$WORK/poste2/A" 0; }
 same_trees() { diff -r -x .cotransfert "$WORK/hub/A" "$WORK/cli/A" >/dev/null && diff -r -x .cotransfert "$WORK/hub/A" "$WORK/poste2/A" >/dev/null; }
 
+# Systeme qui refuse la surveillance (limite inotify) : le hub parcourt le dossier.
+run_sans_surveillance() {
+  echo "== deux clients, limite inotify atteinte sur le hub"
+  local real="$HUB"
+  # inotify_add_watch remplace : refuse comme le noyau au-dela de 2 dossiers
+  cat > "$WORK/limite.c" <<'FIN'
+#include <errno.h>
+#include <stdint.h>
+int inotify_add_watch(int fd, const char *path, uint32_t mask) {
+  static int n;
+  (void)fd; (void)path; (void)mask;
+  if (n >= 2) { errno = ENOSPC; return -1; }
+  return ++n;
+}
+FIN
+  if ! cc -shared -fPIC -o "$WORK/limite.so" "$WORK/limite.c" 2>/dev/null; then
+    echo "  IGNORE (pas de compilateur C)"; return
+  fi
+  printf '#!/bin/sh\nLD_PRELOAD="%s" exec "%s" "$@"\n' "$WORK/limite.so" "$real" > "$WORK/hub-limite.sh"
+  chmod +x "$WORK/hub-limite.sh"
+  HUB="$WORK/hub-limite.sh"
+  run_deux direct 60 --peer 127.0.0.1
+  grep -q "dossier parcouru regulierement" "$WORK/hub.out" && ok "hub sans surveillance du systeme" || ko "limite inotify non atteinte"
+  HUB="$real"
+}
+
 run_deux() { # <canal> <delai> [args client...]
   local ch=$1 T=$2; shift 2
   echo "== deux clients sur un dossier du hub ($ch)"
@@ -288,7 +323,8 @@ case "${1:-tout}" in
   migration) run_migration ;;
   km) run_km ;;
   deux) run_deux direct 30 --peer 127.0.0.1; run_deux disque 90 ;;
-  tout) run_direct; run_secret; run_syncignore; run_migration; run_km; run_deux direct 30 --peer 127.0.0.1; run_deux disque 90; run_disque; run_drime ;;
+  sans-surveillance) run_sans_surveillance ;;
+  tout) run_direct; run_secret; run_syncignore; run_migration; run_km; run_deux direct 30 --peer 127.0.0.1; run_deux disque 90; run_sans_surveillance; run_disque; run_drime ;;
 esac
 cleanup
 echo "== journaux dans $WORK"

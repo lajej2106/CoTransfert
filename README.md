@@ -178,7 +178,8 @@ de le refaire sur l'autre.
   `.syncignore` ne peut pas lever.
 - **Tant qu'un conflit attend sur un poste, son fichier est protégé** : aucun
   envoi ordinaire de l'autre poste ne l'écrase (une version déjà gardée en copie
-  est ignorée, une version nouvelle devient une copie de plus) et une
+  est ignorée, une version nouvelle est gardée en copie ; quand l'autre poste a
+  simplement continué de modifier la version déjà en copie, elle la remplace) et une
   suppression venue de l'autre poste est ignorée.
 - **Sans session en cours** (aucun canal choisi, autre poste absent) le choix
   est appliqué tout de suite sur ce poste et envoyé au début de la prochaine

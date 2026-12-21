@@ -44,6 +44,11 @@ pub enum ConflictPolicy {
 }
 
 const SUPPRESS_TTL_MS: i64 = 10_000;
+/// Sans surveillance du systeme : pause minimale entre deux parcours du dossier.
+const POLL_MIN_MS: u64 = 5_000;
+
+/// Fichiers vus au dernier parcours : rel -> (date, taille).
+type Seen = HashMap<String, (i64, i64)>;
 
 /// Version recue en attente : la cible etait tenue ouverte par une autre application.
 struct Pending {
@@ -89,6 +94,8 @@ pub struct Engine {
     early: Mutex<Option<Vec<watcher::Event>>>,
     /// Le systeme a perdu des evenements : comparer le disque a l'index.
     rescan_asked: Arc<AtomicBool>,
+    /// Le systeme refuse de surveiller (tout) le dossier : le parcourir regulierement.
+    poll_asked: Arc<AtomicBool>,
     index: Mutex<Index>,
     memo: Mutex<Memo>,
     /// Etat local courant (rel -> etat), alimente par le scan puis les ecritures.
@@ -136,6 +143,7 @@ impl Engine {
             dir_lock,
             early: Mutex::new(Some(Vec::new())),
             rescan_asked: Arc::new(AtomicBool::new(false)),
+            poll_asked: Arc::new(AtomicBool::new(false)),
             local: Mutex::new(HashMap::new()),
             suppress_upsert: Mutex::new(HashMap::new()),
             suppress_delete: Mutex::new(HashMap::new()),
@@ -207,6 +215,7 @@ impl Engine {
         match Watcher::start(
             &self.dir,
             Arc::clone(&self.rescan_asked),
+            Arc::clone(&self.poll_asked),
             move |rel| excl.excluded(rel),
             move |ev| me.on_local_event(ev),
         ) {
@@ -214,12 +223,24 @@ impl Engine {
                 crate::log!("{}: surveillance live active", self.role);
                 *watcher = Some(w);
             }
-            Err(e) => crate::log!("{}: surveillance live indisponible ({e})", self.role),
+            Err(e) => {
+                crate::log!(
+                    "{}: surveillance live indisponible ({e}) -> dossier parcouru regulierement",
+                    self.role
+                );
+                self.poll_asked.store(true, Ordering::SeqCst);
+            }
         }
 
         // 1) scan initial
         let scanned = self.scan_local();
         crate::log!("{}: scan initial = {} fichier(s)", self.role, scanned.len());
+        let seen: Option<Seen> = self.poll_asked.load(Ordering::SeqCst).then(|| {
+            scanned
+                .iter()
+                .map(|(rel, st)| (rel.clone(), (st.mtime, st.size)))
+                .collect()
+        });
         *lock(&self.local) = scanned;
 
         // 1bis) choix de conflit faits sans session, puis changements hors session
@@ -244,6 +265,10 @@ impl Engine {
         thread::Builder::new()
             .name("cotp-status".into())
             .spawn(move || me.status_loop())?;
+        let me = Arc::clone(self);
+        thread::Builder::new()
+            .name("cotp-poll".into())
+            .spawn(move || me.poll_loop(seen))?;
 
         let _ = receiver.join();
         Ok(())
@@ -306,39 +331,52 @@ impl Engine {
 
     fn scan_local(&self) -> HashMap<String, State> {
         let mut out = HashMap::new();
-        self.walk(&self.dir, &mut out);
+        self.walk(&self.dir, &mut |rel, path, mtime, size| {
+            match index::hash_file(path) {
+                Ok(hash) => {
+                    out.insert(rel, State::new(hash, mtime, size));
+                }
+                Err(e) => crate::log!("scan: {rel} illisible ({e})"),
+            }
+        });
         out
     }
 
-    fn walk(&self, cur: &Path, out: &mut HashMap<String, State>) {
+    /// Parcourt les fichiers non exclus (rel, chemin, date, taille). Faux si un
+    /// dossier n'a pas pu etre lu : une absence ne prouve alors rien.
+    fn walk(&self, cur: &Path, visit: &mut dyn FnMut(String, &Path, i64, i64)) -> bool {
         let Ok(entries) = fs::read_dir(cur) else {
-            return;
+            return false;
         };
-        for entry in entries.flatten() {
+        let mut complete = true;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                complete = false;
+                continue;
+            };
             let path = entry.path();
-            let Ok(ft) = entry.file_type() else { continue };
+            let Ok(ft) = entry.file_type() else {
+                complete = false;
+                continue;
+            };
             let rel = self.rel(&path);
             if ft.is_dir() {
                 // on descend dans .cotransfert pour y trouver .syncignore ; pas dans les dossiers exclus
                 if rel == META || !self.excluded(&rel) {
-                    self.walk(&path, out);
+                    complete &= self.walk(&path, visit);
                 }
             } else if ft.is_file() {
                 if self.excluded(&rel) {
                     continue;
                 }
-                match index::hash_file(&path) {
-                    Ok(hash) => {
-                        let md = entry.metadata().ok();
-                        let mtime =
-                            util::system_millis(md.as_ref().and_then(|m| m.modified().ok()));
-                        let size = md.map(|m| m.len() as i64).unwrap_or(0);
-                        out.insert(rel, State::new(hash, mtime, size));
-                    }
-                    Err(e) => crate::log!("scan: {rel} illisible ({e})"),
-                }
+                // date lue AVANT le contenu : une ecriture entre les deux se verra au parcours suivant
+                let md = entry.metadata().ok();
+                let mtime = util::system_millis(md.as_ref().and_then(|m| m.modified().ok()));
+                let size = md.map(|m| m.len() as i64).unwrap_or(0);
+                visit(rel, &path, mtime, size);
             }
         }
+        complete
     }
 
     fn rel(&self, abs: &Path) -> String {
@@ -788,6 +826,75 @@ impl Engine {
             lock(&self.index).save();
             crate::log!("{}: rescan : {changed} changement(s) envoye(s)", self.role);
         }
+    }
+
+    // =========================================================================
+    //  Parcours regulier (le systeme refuse la surveillance)
+    // =========================================================================
+
+    /// Remplace la surveillance quand le systeme la refuse (limite inotify, que
+    /// seul un administrateur peut relever) : sans elle, rien ne passerait d'un
+    /// client a l'autre avant une reconnexion. Dates et tailles seulement ; un
+    /// changement suit ensuite le chemin d'un evenement ordinaire.
+    fn poll_loop(&self, mut seen: Option<Seen>) {
+        let mut pause = POLL_MIN_MS;
+        while self.running() {
+            let until = util::now_millis() + pause as i64;
+            while self.running() && util::now_millis() < until {
+                util::sleep_ms(500);
+            }
+            if !self.running() || !self.poll_asked.load(Ordering::SeqCst) {
+                continue;
+            }
+            let t0 = util::now_millis();
+            match seen.as_mut() {
+                Some(s) => self.poll(s),
+                None => {
+                    // surveillance perdue en cours de session : etat lu avant la comparaison complete
+                    seen = Some(self.look().0);
+                    self.rescan();
+                }
+            }
+            // jamais plus d'un sixieme du temps a parcourir le disque
+            pause = POLL_MIN_MS.max(5 * (util::now_millis() - t0).max(0) as u64);
+        }
+    }
+
+    fn look(&self) -> (Seen, bool) {
+        let mut now = Seen::new();
+        let complete = self.walk(&self.dir, &mut |rel, _, mtime, size| {
+            now.insert(rel, (mtime, size));
+        });
+        (now, complete)
+    }
+
+    fn poll(&self, seen: &mut Seen) {
+        let (mut now, complete) = self.look();
+        let event = |rel: &str, kind| {
+            self.live_event(watcher::Event {
+                kind,
+                rel: rel.to_string(),
+                abs: self.dir.join(rel),
+            })
+        };
+        for (rel, st) in &now {
+            if seen.get(rel) != Some(st) {
+                event(rel, Kind::Upsert);
+            }
+        }
+        // dossier illisible ou soudain vide (demonte ?) : aucune suppression a en deduire
+        let sure = complete && !now.is_empty();
+        for (rel, st) in seen.iter() {
+            if now.contains_key(rel) {
+                continue;
+            }
+            if sure {
+                event(rel, Kind::Delete);
+            } else {
+                now.insert(rel.clone(), *st);
+            }
+        }
+        *seen = now;
     }
 
     // =========================================================================
@@ -1292,7 +1399,9 @@ impl Engine {
                         let _ = fs::remove_file(tmp);
                         return Ok(());
                     }
+                    let older = conflicts::copies_of(&self.root_name, rel);
                     self.keep_both(tmp, target, rel, m)?;
+                    self.drop_outdated_copies(rel, m.base, &older);
                     lock(&self.index).save();
                     return Ok(());
                 }
@@ -1424,6 +1533,26 @@ impl Engine {
         ));
         status::log(&self.root_name, &format!("conflit: {rel}"));
         Ok(())
+    }
+
+    /// Le pair a modifie la version deja gardee en copie : sa nouvelle version la
+    /// remplace. Sinon un fichier reecrit sans cesse ajouterait une copie a chaque fois.
+    fn drop_outdated_copies(&self, rel: &str, base: i64, older: &[String]) {
+        if base == BASE_UNKNOWN || base == BASE_ABSENT {
+            return;
+        }
+        for c in older {
+            let p = self.dir.join(c);
+            if index::hash_file(&p).ok() != Some(base) {
+                continue;
+            }
+            match fs::remove_file(&p) {
+                Ok(()) => crate::log!(
+                    "[CONFLIT] {rel} : copie {c} remplacee par la version suivante de l'autre poste"
+                ),
+                Err(e) => crate::log!("conflits: copie {c} non retiree ({e})"),
+            }
+        }
     }
 
     /// Pose le contenu temporaire sur la cible de facon atomique, avec anti-echo.

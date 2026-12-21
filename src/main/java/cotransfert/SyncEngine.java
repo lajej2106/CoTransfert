@@ -773,6 +773,27 @@ public final class SyncEngine {
         if (any) Conflicts.changed(rootName);
     }
 
+    /**
+     * Le pair a modifie la version deja gardee en copie : sa nouvelle version la
+     * remplace. Sinon un fichier reecrit sans cesse ajouterait une copie a chaque fois.
+     */
+    private void dropOutdatedCopies(String rel, long base, java.util.List<String> older) {
+        if (base == Transfer.BASE_UNKNOWN || base == Transfer.BASE_ABSENT) return;
+        boolean any = false;
+        for (String c : older) {
+            try {
+                Path p = dir.resolve(c);
+                if (!Files.isRegularFile(p) || Index.hashFile(p) != base) continue;
+                Files.delete(p);
+                any = true;
+                Agent.log("[CONFLIT] %s : copie %s remplacee par la version suivante de l'autre poste", rel, c);
+            } catch (IOException e) {
+                Agent.log("conflits: copie %s non retiree (%s)", c, e.getMessage());
+            }
+        }
+        if (any) Conflicts.changed(rootName);
+    }
+
     /** Vrai si une copie en attente de ce fichier a deja ce contenu. */
     private boolean alreadyKept(String rel, long hash) {
         for (String c : Conflicts.copiesOf(rootName, rel)) {
@@ -974,7 +995,9 @@ public final class SyncEngine {
                     Files.deleteIfExists(tmp);     // cette version du pair est deja gardee en copie
                     return;
                 }
+                java.util.List<String> older = Conflicts.copiesOf(rootName, rel);
                 keepBoth(tmp, target, rel, m);
+                dropOutdatedCopies(rel, m.base, older);
                 index.save();
                 return;
             }

@@ -7,7 +7,8 @@
 //! (existe -> Upsert, sinon -> Delete). Un dossier cree d'un coup est parcouru
 //! (ses fichiers sont emis). Quand le systeme signale une perte d'evenements,
 //! un rescan est demande au moteur (drapeau `rescan`, propre a chaque moteur :
-//! plusieurs peuvent surveiller le meme dossier).
+//! plusieurs peuvent surveiller le meme dossier). Quand il refuse de surveiller
+//! (limite inotify), le moteur parcourt lui-meme le dossier (drapeau `refused`).
 
 use notify::{EventKind, EventKindMask, RecursiveMode, Watcher as _};
 use std::collections::HashMap;
@@ -52,6 +53,7 @@ impl Watcher {
     pub fn start(
         root: &Path,
         rescan: Arc<AtomicBool>,
+        refused: Arc<AtomicBool>,
         excluded: impl Fn(&str) -> bool + Send + Sync + 'static,
         listener: impl Fn(Event) + Send + Sync + 'static,
     ) -> io::Result<Watcher> {
@@ -75,6 +77,12 @@ impl Watcher {
                     on_raw(&r2, &e2, &p2, &p, created);
                 }
             }
+            // les dossiers crees ensuite ne seront plus surveilles
+            Err(e) if matches!(e.kind, notify::ErrorKind::MaxFilesWatch) => {
+                if !refused.swap(true, Ordering::SeqCst) {
+                    crate::log!("watcher: {e} -> dossier parcouru regulierement");
+                }
+            }
             Err(e) => {
                 crate::log!("watcher: {e} -> rescan");
                 rescan.store(true, Ordering::SeqCst);
@@ -84,7 +92,15 @@ impl Watcher {
             notify::RecommendedWatcher::new(on_event, config).map_err(io::Error::other)?;
         inner
             .watch(&root, RecursiveMode::Recursive)
-            .map_err(io::Error::other)?;
+            .map_err(|e| {
+                // sans la liste des chemins : un seul message lisible dans le journal
+                let limit = matches!(e.kind, notify::ErrorKind::MaxFilesWatch);
+                if limit {
+                    io::Error::other("limite inotify du systeme atteinte, voir fs.inotify.max_user_watches")
+                } else {
+                    io::Error::other(e)
+                }
+            })?;
 
         let (r3, p3, s3) = (root.clone(), Arc::clone(&pending), Arc::clone(&stop));
         thread::Builder::new()
@@ -194,6 +210,7 @@ mod tests {
         let s2 = Arc::clone(&seen);
         let w = Watcher::start(
             &dir,
+            Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
             |_| false,
             move |ev| {
