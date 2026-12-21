@@ -477,7 +477,7 @@ purge() { # reponses lues : le poste A a retire son prompt
 
 cmd_run() {
     work= key=$CONF_DIR/key agent_cmd=
-    tools=${AGENT_BUS_TOOLS:-Read,Grep,Glob,Edit,Write} mode=acceptEdits
+    tools=${AGENT_BUS_TOOLS:-Read,Grep,Glob,Edit,Write} mode=auto
     max_age=86400 timeout=3600 once= interval=2 live=auto
     while [ $# -gt 0 ]; do case $1 in
         --bus) no_bus_opt ;;

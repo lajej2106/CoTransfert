@@ -18,6 +18,7 @@ import argparse
 import curses
 import hashlib
 import hmac
+import json
 import locale
 import os
 import re
@@ -31,9 +32,13 @@ TMPEXT = ".abtmp"
 BUS_NAME = ".agent-bus"
 CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
                         "cotransfert-agent-bus")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+                         "cotransfert-agent-bus")
+HISTORY_MAX = 500           # prompts gardes d'un lancement a l'autre
+BELL_AFTER = 10             # signal sonore si la reponse a pris plus de S secondes
 POLL = 0.3                  # lecture du bus (s)
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 UUID = re.compile(r"^[0-9a-fA-F-]{36}$")
 
 
@@ -248,7 +253,9 @@ class Job:
 # --- Mise en page ---------------------------------------------------------------------
 
 def cwidth(c):
-    if unicodedata.combining(c):
+    if c < "\x7f":
+        return 1
+    if unicodedata.category(c) in ("Mn", "Me", "Cf"):
         return 0
     return 2 if unicodedata.east_asian_width(c) in ("W", "F") else 1
 
@@ -298,35 +305,202 @@ def classify(line):
     if line.startswith("● "):
         return "tool"
     if line.startswith("  ⎿  "):
-        return "error" if line.endswith("(erreur)") else "result"
+        return "failed" if line.endswith("(erreur)") else "result"
     if line.startswith("erreur : "):
         return "error"
     return "text"
 
 
-INDENT = {"user": 2, "user2": 2, "tool": 2, "result": 5}
+INDENT = {"user": 2, "user2": 2, "tool": 2, "result": 5, "failed": 5, "error": 2}
+WHEEL = 3                   # lignes par cran de molette
+WHEEL_UP = curses.BUTTON4_PRESSED
+WHEEL_DOWN = getattr(curses, "BUTTON5_PRESSED", 0x200000)   # absent avant Python 3.10
+DENIED = re.compile(r"requires approval|requested permissions|permission to use .* denied", re.I)
+FENCE = re.compile(r"^\s*(```|~~~)")
+HEADING = re.compile(r"^#{1,6}\s+")
+BULLET = re.compile(r"^(\s*)([-*+]|\d{1,3}[.)])\s+")
+INLINE = re.compile(r"(`+)(?P<code>.+?)\1(?!`)|\*\*(?P<bold>\S(?:.*?\S)?)\*\*")
+
+
+def inline(text, base):
+    """Markdown en ligne (`code`, **gras**) -> (texte sans marques, un style par caractere)."""
+    out, styles, pos = [], [], 0
+    for m in INLINE.finditer(text):
+        kind = "code" if m.group("code") is not None else "bold"
+        for part, st in ((text[pos:m.start()], base), (m.group(kind), kind)):
+            out.append(part)
+            styles += [st] * len(part)
+        pos = m.end()
+    out.append(text[pos:])
+    styles += [base] * (len(text) - pos)
+    return "".join(out), styles
+
+
+def segments(text, styles):
+    """Regroupe les caracteres voisins de meme style -> [(texte, style)]."""
+    segs = []
+    for c, st in zip(text, styles):
+        if segs and segs[-1][1] == st:
+            segs[-1][0].append(c)
+        else:
+            segs.append(([c], st))
+    return [("".join(cs), st) for cs, st in segs]
+
+
+def fit(text, width):
+    """Coupe a width colonnes, avec des points de suspension."""
+    if swidth(text) <= width:
+        return text
+    out, used = [], 0
+    for c in text:
+        used += cwidth(c)
+        if used > width - 1:
+            break
+        out.append(c)
+    return "".join(out).rstrip() + "…"
+
+
+def compact(kind, text, work, width):
+    """Appel d'outil ou resultat -> une seule ligne lisible (Ctrl-O : texte complet)."""
+    text = clean(text)
+    head, body = ("● ", text[2:]) if kind == "tool" else ("  ⎿  ", text[5:])
+    if kind == "failed":
+        body = body[:-len("(erreur)")].rstrip()
+        if DENIED.search(body):
+            body = "refuse : non autorise par le runner (--tools, --permission-mode)"
+        else:
+            body = "erreur : " + body
+    body = re.sub(r"</?(persisted-output|tool_use_error)>", " ", body)
+    body = re.sub(r"(\(|^)cd %s/?\s*&&\s*" % re.escape(work), r"\1", body)
+    body = body.replace(work + "/", "")
+    body = re.sub(r"\s+", " ", body).strip() or "(vide)"
+    end = ")" if kind == "tool" and body.endswith(")") else ""
+    if swidth(head + body) > width:
+        body = fit(body, width - swidth(head + end)) + end
+    return head + body
+
+
+def layout_entry(kind, text, width):
+    """Une entree de la conversation -> lignes d'ecran, chacune en [(texte, style)]."""
+    text = clean(text)
+    indent = INDENT.get(kind, 0)
+    if kind == "user":
+        text, styles = "› " + text, ["user"] * 2 + ["bold"] * len(text)
+    elif kind == "user2":
+        text = "  " + text
+        styles = ["bold"] * len(text)
+    elif kind == "tool":
+        name = text.find("(")
+        name = len(text) if name < 0 else name
+        styles = ["dot"] * 2 + ["bold"] * (name - 2) + ["text"] * (len(text) - name)
+    elif kind == "heading":
+        text, styles = inline(HEADING.sub("", text), "bold")
+    elif kind == "text":
+        m = BULLET.match(text)
+        indent = min(m.end(), 12) if m else 0
+        text, styles = inline(text, "text")
+    else:
+        styles = [kind] * len(text)
+    out, pos = [], 0
+    for i, line in enumerate(wrap(text, width, indent)):
+        pad = min(indent, len(line)) if i else 0
+        body = line[pad:]
+        # wrap() ne retire que des espaces, aux coupures : on retrouve la suite.
+        at = max(pos, text.find(body, pos))
+        pos = at + len(body)
+        out.append(segments(line[:pad] + body, ["text"] * pad + styles[at:pos]))
+    return out
+
+
+def duration(secs):
+    secs = int(secs)
+    if secs < 60:
+        return "%ds" % secs
+    if secs < 3600:
+        return "%dm%02ds" % (secs // 60, secs % 60)
+    return "%dh%02dm" % (secs // 3600, secs // 60 % 60)
+
+
+class History:
+    """Prompts deja envoyes, par projet, gardes HORS du dossier synchronise."""
+
+    def __init__(self, bus_path):
+        name = hashlib.sha256(os.fsencode(os.path.realpath(bus_path))).hexdigest()[:16]
+        self.path = os.path.join(STATE_DIR, "tui-history-%s.jsonl" % name)
+        self.items = []
+        try:
+            with open(self.path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        v = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(v, str):
+                        self.items.append(clean(v))
+        except OSError:
+            return
+        if len(self.items) > HISTORY_MAX:
+            self.items = self.items[-HISTORY_MAX:]
+            try:
+                Bus.write_atomic(self.path, "".join(json.dumps(v) + "\n" for v in self.items).encode())
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
+
+    def add(self, text):
+        if self.items and self.items[-1] == text:
+            return
+        self.items.append(text)
+        try:
+            os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(text) + "\n")
+        except OSError:
+            pass                        # l'historique reste au moins en memoire
+
+
+COMMANDS = (
+    ("/new", "nouvelle session au prochain prompt"),
+    ("/resume", "reprendre une session : /resume <session>"),
+    ("/session", "afficher la session en cours"),
+    ("/details", "outils et resultats complets ou resumes (Ctrl-O)"),
+    ("/mouse", "molette active ou non (sans : selection normale du terminal)"),
+    ("/clear", "effacer l'ecran (la session continue)"),
+    ("/help", "aide"),
+    ("/exit", "quitter"),
+)
 
 HELP = [
-    "Entree : envoyer    Alt-Entree ou Ctrl-J : nouvelle ligne    Haut/Bas : historique",
+    "Entree : envoyer    Alt-Entree ou Ctrl-J : nouvelle ligne    Tab : completer une commande",
+    "Haut/Bas : ligne precedente/suivante de la saisie, puis historique",
+    "Ctrl-Gauche/Droite : mot a mot    Ctrl-W, Ctrl-U, Ctrl-K : effacer mot, avant, apres",
     "Echap ou Ctrl-C pendant une reponse : interrompre l'agent (Ctrl-C encore : ne plus attendre)",
-    "PgPrec/PgSuiv : defiler    Ctrl-L : redessiner    Ctrl-C deux fois ou Ctrl-D : quitter",
-    "/new nouvelle session   /resume <session>   /session   /clear   /help   /exit",
-    "Un prompt envoye pendant une reponse est mis en file et part ensuite.",
-]
+    "Molette, PgPrec/PgSuiv : defiler    Debut/Fin (saisie vide) : haut, bas de la conversation",
+    "Ctrl-O : details des outils    Maj + souris : selectionner du texte (Option sous iTerm2)",
+    "Ctrl-L : redessiner    Ctrl-C deux fois ou Ctrl-D : quitter",
+    "Un prompt envoye pendant une reponse est mis en file ; Haut (saisie vide) le reprend.",
+] + ["%-10s %s" % c for c in COMMANDS]
 
 
 # --- Application ------------------------------------------------------------------------
 
 class App:
-    def __init__(self, scr, bus, session, timeout):
+    def __init__(self, scr, bus, session, timeout, bell=True):
         self.scr, self.bus, self.session, self.timeout = scr, bus, session, timeout
+        self.bell = bell
+        self.work = os.path.dirname(bus.path)
+        self.details = False            # False : une ligne par appel d'outil ou resultat
         self.entries = []               # (genre, texte)
-        self.wrapped = []               # (genre, ligne, premiere ?)
+        self.wrapped = []               # lignes d'ecran : [(texte, style)]
         self.wrap_w = None
         self.scroll = 0                 # lignes remontees depuis le bas
         self.unseen = 0
         self.buf, self.cur = [], 0
-        self.history, self.hist = [], None
+        self.history, self.hist = History(bus.path), None
+        self.draft = []                 # saisie mise de cote pendant le parcours de l'historique
+        self.fence = False              # dans un bloc de code Markdown
+        self.tools, self.last_tool = 0, ""
         self.queue = []
         self.job = None
         self.status, self.status_until = "", 0
@@ -355,15 +529,19 @@ class App:
         self.C = {
             "user": curses.color_pair(1) | curses.A_BOLD,
             "dot": curses.color_pair(2) | curses.A_BOLD,
-            "tool": curses.A_BOLD,
+            "bold": curses.A_BOLD,
+            "code": curses.color_pair(1),
             "result": curses.A_DIM,
             "error": curses.color_pair(3),
+            "failed": curses.color_pair(3),
             "info": curses.color_pair(4),
             "dim": curses.A_DIM,
             "text": curses.A_NORMAL,
             "head": curses.A_REVERSE,
             "accent": curses.color_pair(5) | curses.A_BOLD,
         }
+        curses.mouseinterval(0)
+        self.set_mouse(True)
         self._term("\x1b[?2004h")       # collage encadre : un collage multi-ligne n'envoie rien
 
         self.add("info", "agent-bus : %s" % os.path.dirname(bus.path))
@@ -379,35 +557,48 @@ class App:
         except OSError:
             pass
 
+    def set_mouse(self, on):
+        self.mouse = on
+        curses.mousemask(WHEEL_UP | WHEEL_DOWN if on else 0)
+
+    def wheel(self, up):
+        self.scroll = max(0, self.scroll + (WHEEL if up else -WHEEL))
+
     # -- transcription
+    def layout(self, kind, text, w):
+        if kind in ("tool", "result", "failed") and not self.details:
+            text = compact(kind, text, self.work, w - 1)
+        return layout_entry(kind, text, w - 1)
+
+    def toggle_details(self):
+        self.details = not self.details
+        self.wrap_w = None              # remise en page au prochain dessin
+        self.flash("outils et resultats : %s" % ("complets" if self.details else "resumes"))
+
     def add(self, kind, text):
-        if kind == "text" and text.startswith("```"):
-            kind = "dim"
-        elif kind == "text" and text.startswith("#"):
-            kind = "tool"
+        if kind == "text":
+            if FENCE.match(text):
+                self.fence = not self.fence
+                kind = "dim"
+            elif self.fence:
+                kind = "code"
+            elif HEADING.match(text):
+                kind = "heading"
+        elif kind != "blank":
+            self.fence = False          # le texte de l'agent est fini : bloc jamais referme
         self.entries.append((kind, text))
         if self.wrap_w is not None:
-            new = self._wrap_entry(kind, text, self.wrap_w)
+            new = self.layout(kind, text, self.wrap_w)
             self.wrapped.extend(new)
             if self.scroll:
                 self.scroll += len(new)
                 self.unseen += len(new)
 
-    def _wrap_entry(self, kind, text, w):
-        if kind == "user":
-            text = "› " + text
-        elif kind == "user2":
-            text = "  " + text
-        out = []
-        for i, l in enumerate(wrap(clean(text), w - 1, INDENT.get(kind, 0))):
-            out.append((kind, l, i == 0))
-        return out
-
     def rewrap(self, w):
         self.wrap_w = w
         self.wrapped = []
         for kind, text in self.entries:
-            self.wrapped.extend(self._wrap_entry(kind, text, w))
+            self.wrapped.extend(self.layout(kind, text, w))
 
     def flash(self, msg, secs=3):
         self.status, self.status_until = msg, time.time() + secs
@@ -418,8 +609,7 @@ class App:
         if not text.strip():
             return
         self.buf, self.cur, self.hist = [], 0, None
-        if not self.history or self.history[-1] != text:
-            self.history.append(text)
+        self.history.add(text)
         cmd = text.strip()
         if cmd.startswith("/"):
             name, _, arg = cmd.partition(" ")
@@ -446,8 +636,14 @@ class App:
                     self.session = arg
                     self.add("info", "session reprise : %s" % arg)
                 return
+            if name == "/details":
+                return self.toggle_details()
+            if name == "/mouse":
+                self.set_mouse(not self.mouse)
+                return self.flash("molette " + ("active (Maj + souris : selectionner)" if self.mouse
+                                                else "coupee : selection normale du terminal"))
             if name == "/clear":
-                self.entries, self.wrapped, self.scroll = [], [], 0
+                self.entries, self.wrapped, self.scroll, self.unseen = [], [], 0, 0
                 return
         self.scroll = self.unseen = 0
         if self.job:
@@ -464,7 +660,10 @@ class App:
             mid = self.bus.send(text + "\n", self.session)
         except OSError as e:
             self.add("error", "depot impossible : %s" % e)
+            if not self.buf:                # rien n'est perdu : le prompt revient dans la saisie
+                self.set_input(text)
             return
+        self.tools, self.last_tool = 0, ""
         self.job = Job(self.bus, mid)
 
     def interrupt(self, hard=False):
@@ -516,7 +715,14 @@ class App:
     def on_event(self, e):
         j = self.job
         if e[0] == "line":
-            self.add(classify(e[1]), e[1])
+            kind = classify(e[1])
+            if kind == "tool":
+                self.tools += 1
+                self.last_tool = clean(e[1][2:])
+            if kind == "text" and e[1].strip() and self.entries and \
+                    self.entries[-1][0] in ("tool", "result", "failed"):
+                self.add("blank", "")       # le texte de l'agent se detache des outils
+            self.add(kind, e[1])
         elif e[0] == "stream_bad":
             self.add("error", "FLUX REJETE (signature invalide) : direct arrete, reponse finale verifiee a suivre")
         elif e[0] == "rejected":
@@ -541,7 +747,9 @@ class App:
                     except OSError:
                         pass
                 code = hdr.get("exit", "")
-                took = "%ds" % (time.time() - j.started)
+                took = duration(time.time() - j.started)
+                if self.tools:
+                    took += " · %d outil%s" % (self.tools, "s" if self.tools > 1 else "")
                 if code == "0":
                     self.add("dim", "✓ " + took)
                 elif code == "143" and j.cancelled:
@@ -551,8 +759,79 @@ class App:
             self.add("blank", "")
             self.bus.clean(j.id)
             self.job = None
+            if self.bell and not j.cancelled and time.time() - j.started >= BELL_AFTER:
+                curses.beep()
 
     # -- saisie
+    def set_input(self, text):
+        self.buf = list(text)
+        self.cur = len(self.buf)
+
+    def word_left(self):
+        i = self.cur
+        while i > 0 and self.buf[i - 1] in " \n":
+            i -= 1
+        while i > 0 and self.buf[i - 1] not in " \n":
+            i -= 1
+        return i
+
+    def word_right(self):
+        i, n = self.cur, len(self.buf)
+        while i < n and self.buf[i] in " \n":
+            i += 1
+        while i < n and self.buf[i] not in " \n":
+            i += 1
+        return i
+
+    def delete_word(self):
+        i = self.word_left()
+        del self.buf[i:self.cur]
+        self.cur = i
+
+    def matches(self):
+        """Commandes qui commencent comme la saisie."""
+        text = "".join(self.buf)
+        if not text.startswith("/") or " " in text or "\n" in text:
+            return []
+        return [c for c in COMMANDS if c[0].startswith(text)]
+
+    def complete(self):
+        m = self.matches()
+        if m:
+            text = os.path.commonprefix([c[0] for c in m])
+            self.set_input(text + " " if m[0][0] == "/resume" and len(m) == 1 else text)
+
+    def vertical(self, step):
+        """Haut / Bas : dans la saisie d'abord, puis la file, puis l'historique."""
+        rows, pos = self.layout_input(self.scr.getmaxyx()[1] - 3)
+        y, x = pos[self.cur]
+        if 0 <= y + step < len(rows):
+            self.cur = min((i for i, p in enumerate(pos) if p[0] == y + step),
+                           key=lambda i: abs(pos[i][1] - x))
+            return
+        items = self.history.items
+        if self.hist is not None and (self.hist >= len(items) or self.buf != list(items[self.hist])):
+            self.hist = None                # rappel modifie : c'est une nouvelle saisie
+        if step < 0:
+            if not self.buf and self.queue:
+                self.set_input(self.queue.pop())
+                self.flash("prompt retire de la file")
+                return
+            if self.hist == 0 or not items:
+                return
+            if self.hist is None:
+                self.draft, self.hist = self.buf, len(items)
+            self.hist -= 1
+        else:
+            if self.hist is None:
+                return
+            self.hist += 1
+            if self.hist >= len(items):
+                self.hist = None
+                self.set_input(self.draft)
+                return
+        self.set_input(items[self.hist])
+
     def insert(self, s):
         self.buf[self.cur:self.cur] = list(s)
         self.cur += len(s)
@@ -599,50 +878,59 @@ class App:
             del self.buf[self.cur:]
             return
         if ch == "\x17":                                    # Ctrl-W
-            i = self.cur
-            while i > 0 and self.buf[i - 1] == " ":
-                i -= 1
-            while i > 0 and self.buf[i - 1] not in " \n":
-                i -= 1
-            del self.buf[i:self.cur]
-            self.cur = i
-            return
+            return self.delete_word()
+        if ch == "\x0f":                                    # Ctrl-O
+            return self.toggle_details()
         if ch == "\x0c":                                    # Ctrl-L
             self.scr.clearok(True)
             return
         if ch == "\t":
+            if self.buf and self.buf[0] == "/":
+                return self.complete()
             return self.insert("    ")
         if ch >= " ":
             return self.insert(ch)
 
     def escape(self):
-        self.scr.nodelay(True)
+        """Echap seul, Alt-<touche> ou sequence du terminal (lue en entier)."""
+        self.scr.timeout(25)
         seq = ""
         try:
-            while len(seq) < 6:
+            while len(seq) < 16:
                 try:
                     c = self.scr.get_wch()
                 except curses.error:
                     break
-                if isinstance(c, int):
-                    break
+                if isinstance(c, int):      # Alt-<touche speciale> : surtout pas un Echap
+                    if c == curses.KEY_BACKSPACE:
+                        self.delete_word()
+                    return
                 seq += c
-                if seq in ("\r", "\n", "[200~") or not "[200~".startswith(seq):
+                if seq[0] == "[":
+                    if len(seq) > 1 and "@" <= c <= "~":
+                        break
+                elif seq[0] != "O" or len(seq) == 2:
                     break
         finally:
             self.scr.timeout(100)
         if seq in ("\r", "\n"):                             # Alt-Entree
-            return self.insert("\n")
-        if seq == "[200~":                                  # debut de collage
+            self.insert("\n")
+        elif seq == "[200~":                                # debut de collage
             self.paste = ""
-            return
-        if seq == "":                                       # Echap seul
+        elif seq in ("b", "[1;5D", "[1;3D"):
+            self.cur = self.word_left()
+        elif seq in ("f", "[1;5C", "[1;3C"):
+            self.cur = self.word_right()
+        elif seq in ("\x7f", "\x08"):                       # Alt-Retour arriere
+            self.delete_word()
+        elif seq == "":                                     # Echap seul
             if self.job:
-                return self.interrupt()
-            if self.buf:
+                self.interrupt()
+            else:
                 self.buf, self.cur = [], 0
-            return
-        # autre sequence Alt-<touche> : ignoree
+        elif seq.startswith(("[<64;", "[<65;")):            # molette (SGR) inconnue de terminfo
+            self.wheel(up=seq[3] == "4")
+        # autre sequence : ignoree
 
     def paste_key(self, ch):
         if isinstance(ch, int):
@@ -657,6 +945,13 @@ class App:
         if k == curses.KEY_RESIZE:
             curses.update_lines_cols()
             self.wrap_w = None
+        elif k == curses.KEY_MOUSE:
+            try:
+                b = curses.getmouse()[4]
+            except curses.error:
+                return
+            if b & (WHEEL_UP | WHEEL_DOWN):
+                self.wheel(up=bool(b & WHEEL_UP))
         elif k == curses.KEY_BACKSPACE:
             if self.cur > 0:
                 del self.buf[self.cur - 1]
@@ -668,6 +963,8 @@ class App:
             self.cur = max(0, self.cur - 1)
         elif k == curses.KEY_RIGHT:
             self.cur = min(len(self.buf), self.cur + 1)
+        elif k in (curses.KEY_HOME, curses.KEY_END) and not self.buf:
+            self.scroll = len(self.wrapped) if k == curses.KEY_HOME else 0
         elif k == curses.KEY_HOME:
             while self.cur > 0 and self.buf[self.cur - 1] != "\n":
                 self.cur -= 1
@@ -675,29 +972,21 @@ class App:
             while self.cur < len(self.buf) and self.buf[self.cur] != "\n":
                 self.cur += 1
         elif k in (curses.KEY_UP, curses.KEY_DOWN):
-            if not self.history:
-                return
-            if k == curses.KEY_UP:
-                self.hist = len(self.history) - 1 if self.hist is None else max(0, self.hist - 1)
-            else:
-                if self.hist is None:
-                    return
-                self.hist += 1
-                if self.hist >= len(self.history):
-                    self.hist, self.buf, self.cur = None, [], 0
-                    return
-            self.buf = list(self.history[self.hist])
-            self.cur = len(self.buf)
+            self.vertical(-1 if k == curses.KEY_UP else 1)
         elif k in (curses.KEY_PPAGE, curses.KEY_NPAGE):
             page = max(1, self.view_h - 2)
             if k == curses.KEY_PPAGE:
                 self.scroll += page
             else:
                 self.scroll = max(0, self.scroll - page)
-                if self.scroll == 0:
-                    self.unseen = 0
         elif k == curses.KEY_ENTER:
             self.submit()
+        else:
+            name = curses.keyname(k)
+            if name in (b"kLFT5", b"kLFT3"):
+                self.cur = self.word_left()
+            elif name in (b"kRIT5", b"kRIT3"):
+                self.cur = self.word_right()
 
     # -- dessin
     def put(self, y, x, s, attr=0):
@@ -717,40 +1006,50 @@ class App:
             pass
 
     def layout_input(self, width):
-        lines, cy, cx = [[]], 0, 0
-        lw = 0
-        for i, c in enumerate(self.buf + [None]):
-            if i == self.cur:
-                cy, cx = len(lines) - 1, lw
-            if c is None:
-                break
-            if c == "\n":
-                lines.append([])
-                lw = 0
-                continue
-            cw = cwidth(c)
+        """-> (lignes d'ecran, position (ligne, colonne) de chaque place du curseur)."""
+        lines, pos, lw = [[]], [], 0
+        for c in self.buf:
+            cw = 0 if c == "\n" else cwidth(c)
             if lw + cw > width:
                 lines.append([])
                 lw = 0
-                if i == self.cur:
-                    cy, cx = len(lines) - 1, 0
-            lines[-1].append(c)
-            lw += cw
-        return ["".join(l) for l in lines], cy, cx
+            pos.append((len(lines) - 1, lw))
+            if c == "\n":
+                lines.append([])
+                lw = 0
+            else:
+                lines[-1].append(c)
+                lw += cw
+        pos.append((len(lines) - 1, lw))
+        return ["".join(l) for l in lines], pos
 
     def state_text(self):
         j = self.job
         if not j:
             return "pret"
-        el = int(time.time() - j.started)
+        secs = time.time() - j.started
+        el = duration(secs)
         sp = SPIN[int(time.time() * 10) % len(SPIN)]
-        q = "  (+%d en file)" % len(self.queue) if self.queue else ""
         if j.cancelled:
-            return "%s interruption demandee... %ds%s" % (sp, el, q)
+            return "%s interruption demandee... %s" % (sp, el)
         if j.state == "sent":
-            hint = "  - aucun runner ? dossier synchronise ?" if el >= 15 else ""
-            return "%s envoye, en attente de l'autre poste %ds%s%s" % (sp, el, hint, q)
-        return "%s en cours %ds  - Echap pour interrompre%s" % (sp, el, q)
+            hint = " - aucun runner ? dossier synchronise ?" if secs >= 15 else ""
+            return "%s envoye, en attente de l'autre poste %s%s" % (sp, el, hint)
+        tool = self.last_tool and compact("tool", "● " + self.last_tool, self.work, 50)[2:]
+        return "%s en cours %s%s" % (sp, el, " · " + tool if tool else "")
+
+    def panel(self, room):
+        """Lignes entre la conversation et la saisie : commandes possibles, sinon file."""
+        if room < 1:
+            return []
+        m = self.matches()
+        if m:
+            return [("%-10s %s" % c, "info") for c in m[:room]]
+        out = [("⋯ en file : " + q.replace("\n", " ⏎ "), "dim") for q in self.queue]
+        if len(out) > min(room, 3):
+            keep = min(room, 3) - 1
+            out = out[:keep] + [("⋯ et %d autre(s) en file" % (len(out) - keep), "dim")]
+        return out
 
     def draw(self):
         scr = self.scr
@@ -762,10 +1061,12 @@ class App:
             return
         if self.wrap_w != w:
             self.rewrap(w)
-        lines, cy, cx = self.layout_input(w - 3)
-        ih = min(len(lines), 8)
+        lines, pos = self.layout_input(w - 3)
+        cy, cx = pos[self.cur]
+        ih = min(len(lines), 8, h - 6)
         top = max(0, cy - ih + 1)
-        self.view_h = vh = h - ih - 3
+        panel = self.panel(min(len(COMMANDS), h - ih - 6))
+        self.view_h = vh = h - ih - 3 - len(panel)
 
         # en-tete
         sess = self.session[:8] if self.session else "nouvelle"
@@ -777,26 +1078,23 @@ class App:
         total = len(self.wrapped)
         self.scroll = min(self.scroll, max(0, total - vh))
         start = max(0, total - vh - self.scroll)
-        for row, (kind, text, first) in enumerate(self.wrapped[start:start + vh]):
-            y = 1 + row
-            if kind == "tool" and first and text.startswith("● "):
-                self.put(y, 0, "●", self.C["dot"])
-                self.put(y, 2, text[2:], self.C["tool"])
-            elif kind == "user" and first:
-                self.put(y, 0, text[:2], self.C["user"])
-                self.put(y, 2, text[2:], curses.A_BOLD)
-            elif kind in ("user", "user2"):
-                self.put(y, 0, text, curses.A_BOLD)
-            elif kind == "blank":
-                continue
-            else:
-                self.put(y, 0, text, self.C.get(kind, 0))
+        for row, segs in enumerate(self.wrapped[start:start + vh]):
+            x = 0
+            for text, style in segs:
+                self.put(1 + row, x, text, self.C.get(style, 0))
+                x += swidth(text)
+        for i, (text, style) in enumerate(panel):
+            self.put(1 + vh + i, 2, text, self.C[style])
 
         # separateur et etat
         sep_y = h - ih - 2
         msg = self.status if time.time() < self.status_until else self.state_text()
-        if self.scroll:
-            msg += "   ↓ %d ligne(s) plus bas (PgSuiv)" % self.scroll
+        if not self.scroll:
+            self.unseen = 0
+        elif self.unseen:
+            msg = "↓ %d nouvelle(s) ligne(s) · %s" % (self.unseen, msg)
+        else:
+            msg = "↓ %d ligne(s) plus bas · %s" % (self.scroll, msg)
         self.put(sep_y, 0, "─" * w, self.C["dim"])
         self.put(sep_y, 1, " %s " % msg, self.C["accent"] if self.job else self.C["dim"])
 
@@ -804,7 +1102,12 @@ class App:
         for i, l in enumerate(lines[top:top + ih]):
             self.put(sep_y + 1 + i, 0, "›" if i + top == 0 else " ", self.C["user"])
             self.put(sep_y + 1 + i, 2, l)
-        foot = "Entree envoyer · Alt-Entree ligne · Echap interrompre · PgPrec/PgSuiv · /help"
+        if self.scroll:
+            foot = "Molette, PgPrec/PgSuiv defiler · Fin (saisie vide) revenir en bas"
+        elif self.job:
+            foot = "Echap interrompre · Entree mettre en file · Ctrl-O details · molette defiler"
+        else:
+            foot = "Entree envoyer · Alt-Entree ligne · Haut historique · / commandes · /help"
         self.put(h - 1, 0, foot, self.C["dim"])
         try:
             curses.curs_set(1)
@@ -825,6 +1128,17 @@ class App:
                 except KeyboardInterrupt:
                     ch = "\x03"
                 self.key(ch)
+                # Tout ce qui est deja arrive (collage) avant de redessiner.
+                for _ in range(20000):
+                    if not self.running:
+                        break
+                    self.scr.timeout(0)
+                    try:
+                        ch = self.scr.get_wch()
+                    except curses.error:
+                        break
+                    self.key(ch)
+                self.scr.timeout(100)
         finally:
             self._term("\x1b[?2004l")
 
@@ -837,6 +1151,8 @@ def main():
     ap.add_argument("-c", "--continue", dest="cont", action="store_true", help="reprend la derniere session")
     ap.add_argument("--resume", default="", help="reprend une session donnee")
     ap.add_argument("--timeout", type=int, default=0, help="abandonne l'attente apres S secondes")
+    ap.add_argument("--no-bell", action="store_true",
+                    help="pas de signal sonore a la fin d'une reponse longue")
     a = ap.parse_args()
     try:
         work, path = open_bus(a.work)
@@ -863,7 +1179,18 @@ def main():
         return 2
     locale.setlocale(locale.LC_ALL, "")
     os.environ.setdefault("ESCDELAY", "25")
-    curses.wrapper(lambda scr: App(scr, bus, session, a.timeout).run())
+    last = []
+
+    def ui(scr):
+        app = App(scr, bus, session, a.timeout, not a.no_bell)
+        try:
+            app.run()
+        finally:
+            last.append(app.session)
+
+    curses.wrapper(ui)
+    if last and last[0]:
+        print("session %s (la reprendre : --resume %s)" % (last[0], last[0]))
     return 0
 
 

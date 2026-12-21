@@ -28,7 +28,7 @@ param(
     [switch]$Keep,
     [int]$Timeout = -1,             # ask : 0 = sans limite (defaut) ; run : 3600 par defaut
     [string]$Tools = "",
-    [string]$PermissionMode = "acceptEdits",
+    [string]$PermissionMode = "auto",
     [string]$AgentCmd = "",
     [int]$MaxAge = 86400,
     [int]$Interval = 2,

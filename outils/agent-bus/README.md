@@ -35,6 +35,11 @@ runner `agent-bus.ps1`, `ask` et `chat` recoivent la reponse complete a la fin.
   de lire ou modifier `.agent-bus/` et de lire le dossier de la cle
   (`--disallowedTools`). Un outil `Bash` large (`--tools Bash`) passerait outre :
   n'autoriser que des commandes precises (`Bash(npm test:*)`).
+- **Mode `auto` par defaut.** `--tools` liste ce qui est autorise d'office ; en
+  mode `auto`, Claude Code decide seul pour le reste, commandes `Bash`
+  comprises, sans rien demander. `--tools` n'est donc plus une limite stricte.
+  Pour s'y tenir : `--permission-mode dontAsk` (hors liste : refuse), ou
+  `acceptEdits` (l'ancien defaut).
 - **Le hub voit tout en clair** : les fichiers synchronises sont sur son disque.
   C'est pour cela que prompts et reponses sont signes avec une cle que **seuls
   A et B** connaissent. Le hub (ou quiconque ecrit dans le dossier) ne peut ni
@@ -124,7 +129,7 @@ conversation defile en haut, la saisie reste en bas, une ligne d'etat dit ou en
 est l'autre poste (envoye, en cours, interruption demandee).
 
 ```sh
-cd ~/work/MonProjet && agent-bus-tui.py          # ou --work DIR ; -c, --resume, --timeout
+cd ~/work/MonProjet && agent-bus-tui.py          # ou --work DIR ; -c, --resume, --timeout, --no-bell
 ```
 
 Python 3.8 ou plus, bibliotheque standard seulement (`curses` : Linux, macOS,
@@ -135,12 +140,24 @@ WSL ; pas Windows natif). Le runner du poste B ne change pas.
 | Entree | envoie (pendant une reponse : mis en file, part ensuite) |
 | Alt-Entree, Ctrl-J | nouvelle ligne ; un collage multi-ligne reste dans la saisie |
 | Echap, Ctrl-C | pendant une reponse : interrompt l'agent ; Ctrl-C encore : ne plus attendre |
-| Haut / Bas | historique des prompts |
-| PgPrec / PgSuiv | defile la conversation |
+| Haut / Bas | ligne precedente / suivante de la saisie, puis historique (la saisie en cours est gardee) ; saisie vide : reprend le dernier prompt en file |
+| Molette, PgPrec / PgSuiv | defile la conversation |
+| Debut / Fin, saisie vide | haut / bas de la conversation |
+| Ctrl-O | outils et resultats : une ligne chacun, ou texte complet |
+| Tab | complete une commande `/...` |
+| Ctrl-Gauche / Droite, Alt-B / F | mot a mot |
 | Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-K, Ctrl-W | debut, fin, effacer avant, apres, mot precedent |
 | Ctrl-C deux fois, Ctrl-D | quitter (un prompt en cours est interrompu) |
 
-Commandes : `/new`, `/resume <session>`, `/session`, `/clear`, `/help`, `/exit`.
+Commandes : `/new`, `/resume <session>`, `/session`, `/details`, `/mouse`,
+`/clear`, `/help`, `/exit`.
+
+La molette demande au terminal de transmettre la souris : pour selectionner du
+texte, tenir Maj (Option sous iTerm2), ou couper la molette avec `/mouse`.
+L'historique des prompts est garde par projet, en clair, sur le poste A et hors
+du dossier synchronise (`~/.local/state/cotransfert-agent-bus/`, lisible du seul
+utilisateur). Un signal sonore annonce la fin d'une reponse de plus de 10 s
+(`--no-bell` pour le couper).
 Memes verifications que `agent-bus.sh` : flux, reponses et demandes
 d'interruption signes, caracteres de controle retires avant affichage.
 
@@ -184,7 +201,7 @@ L'ancienne option `--bus` est refusee.
 |---|---|
 | `--work DIR` | dossier du projet, ou l'agent travaille (obligatoire) ; le bus est `DIR/.agent-bus` |
 | `--tools LISTE` | outils autorises pour Claude Code, `--allowedTools` (defaut `Read,Grep,Glob,Edit,Write`, ou `AGENT_BUS_TOOLS`) |
-| `--permission-mode M` | mode de permission de Claude Code (defaut `acceptEdits`) |
+| `--permission-mode M` | mode de permission de Claude Code (defaut `auto` ; `dontAsk` s'en tient a `--tools`) |
 | `--agent-cmd CMD` | autre agent : commande lancee par `sh -c` (`cmd /c` sous Windows), prompt sur l'entree standard, variables `AGENT_BUS_ID` et `AGENT_BUS_SESSION` ; sa sortie part en direct, ligne a ligne |
 | `--timeout S` | arrete l'agent apres S secondes (defaut 3600, 0 = sans limite) |
 | `--max-age S` | refuse les prompts signes il y a plus de S secondes (defaut 86400) |
