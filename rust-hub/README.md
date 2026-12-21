@@ -27,7 +27,9 @@ root.MonProjet-poste2=MonProjet
 
 - **Les deux clients doivent etre connectes en meme temps.** Un client seul attend ;
   ce qu'il a change entre-temps part quand l'autre arrive. Si l'un part, l'autre
-  se remet en attente ; au retour, les deux dossiers sont compares de nouveau.
+  se remet en attente ; au retour, les deux dossiers sont compares de nouveau. Un
+  client qui disparait sans fermer sa connexion (veille, reseau) est ecarte apres
+  60 s de silence.
 - **Deux clients par dossier, pas plus** : l'index d'un client ne decrit qu'un seul
   autre poste. Plusieurs paires sont possibles, avec des valeurs differentes.
 - **Un nom par poste, jamais partage** : deux postes sous le meme nom se coupent

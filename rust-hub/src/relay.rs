@@ -15,7 +15,8 @@
 //!     client recent ne parcourt son dossier qu'a ce moment, un client plus ancien
 //!     ignore ce cadre ;
 //!   - des que l'un part, la session de l'autre est fermee : il se reconnecte et
-//!     attend. Une session ne melange jamais deux connexions du meme client.
+//!     attend. Une session ne melange jamais deux connexions du meme client ;
+//!   - un client qui annoncait son etat et se tait (`SILENCE`) est considere parti.
 
 use crate::frame::{Header, OP_PING, OP_STATUS, READY_MASTER, READY_PATH, READY_SLAVE};
 use crate::session::TcpSession;
@@ -23,9 +24,13 @@ use crate::status::{self, Link};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 /// Au-dela, un cadre d'etat est transmis sans etre lu par le hub.
 const STATUS_MAX: u64 = 64 << 10;
+/// Un client annonce son etat toutes les 1,5 s : plus un octet pendant ce delai,
+/// il a disparu sans fermer sa connexion (veille, reseau, tunnel).
+const SILENCE: Duration = Duration::from_secs(60);
 
 struct Slot {
     id: u64,
@@ -39,6 +44,7 @@ pub struct Pair {
     slots: Mutex<[Option<Slot>; 2]>,
     changed: Condvar,
     next_id: AtomicU64,
+    silence: Duration,
 }
 
 impl Pair {
@@ -48,6 +54,7 @@ impl Pair {
             slots: Mutex::new([None, None]),
             changed: Condvar::new(),
             next_id: AtomicU64::new(1),
+            silence: SILENCE,
         }
     }
 
@@ -66,6 +73,9 @@ impl Pair {
         let why = match self.forward_all(side, id, &session) {
             Ok(()) => "session remplacee ou fermee".to_string(),
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => "client parti".into(),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                format!("client muet depuis {} s", self.silence.as_secs())
+            }
             Err(e) => e.to_string(),
         };
         self.leave(side, id);
@@ -153,8 +163,16 @@ impl Pair {
         let Some(to) = self.partner(side, id) else {
             return Ok(());
         };
+        let mut reporting = false;
         loop {
             if h.op == OP_STATUS {
+                // seulement apres son premier etat : un client ancien se tait pendant
+                // tout le parcours de son dossier. Compte en octets recus : un long
+                // envoi n'est pas un silence.
+                if !reporting {
+                    reporting = true;
+                    from.set_read_timeout(self.silence)?;
+                }
                 // chaque client ne connait ce dossier que sous son propre nom
                 h.rel_path = self.names[1 - side].clone();
                 if h.content_len() <= STATUS_MAX {
@@ -250,5 +268,24 @@ mod tests {
         assert!(a.recv_header().is_err() && b.recv_header().is_err());
         let _b = link(&pair, 1);
         ready(&a2, READY_MASTER);
+    }
+
+    #[test]
+    fn a_client_that_stops_reporting_is_dropped() {
+        let mut pair = Pair::new("A", "A2");
+        pair.silence = Duration::from_millis(400);
+        let pair = Arc::new(pair);
+        let (a, b) = (link(&pair, 0), link(&pair, 1));
+        ready(&a, READY_MASTER);
+        ready(&b, READY_SLAVE);
+        // muet avant son premier etat : il parcourt son dossier, on attend
+        thread::sleep(Duration::from_millis(900));
+        let st = b"poste\tUP_TO_DATE\t0\t0\t";
+        let t0 = std::time::Instant::now();
+        a.send(&frame(OP_STATUS, "A", st), &mut &st[..]).unwrap();
+        assert_eq!(b.recv_header().unwrap().op, OP_STATUS);
+        // muet apres : l'autre est libere et se remettra en attente
+        assert!(b.recv_header().is_err());
+        assert!(t0.elapsed() >= Duration::from_millis(350));
     }
 }

@@ -105,6 +105,14 @@ public final class SyncEngine {
     /** Decisions du recepteur et ecritures d'une resolution ; aussi l'arret du moteur. */
     private final Object gate = new Object();
     private boolean stopped;   // sous gate
+    /** Demarrage en cours (surveillance, parcours) : l'etat affiche est celui du parcours. */
+    private volatile boolean starting = true;
+    /**
+     * Chemins modifies pendant le demarrage (rel -> chemin), traites une fois le
+     * manifeste parti ; null ensuite (envoi direct). Sous earlyLock.
+     */
+    private Map<String, Path> early = new java.util.LinkedHashMap<>();
+    private final Object earlyLock = new Object();
     private final Status status = Status.get();
 
     /** Etat local capture au demarrage (rel -> etat). */
@@ -168,9 +176,22 @@ public final class SyncEngine {
             Agent.log("%s: moteur de sync demarre sur %s (maitre=%b, conflits=%s)",
                     role, dir, isMaster, policy);
 
+            status.setState(rootName, Status.State.SYNCING);
+            status.log(rootName, "demarrage : mise en place de la surveillance...");
+            // L'autre poste voit ainsi que celui-ci travaille (canal par lots : un lot
+            // de plus sur le support, inutile : l'etat y part apres le manifeste).
+            if (session.interactive()) startReporter();
+
+            // 0) Surveillance AVANT le parcours, qui peut durer des minutes : une
+            //    modification faite entre-temps attend l'envoi du manifeste.
+            watcher = new Watcher(dir, this::excluded, 250, this::onLocalEvent);
+            watcher.start();
+            Agent.log("%s: surveillance active, parcours du dossier...", role);
+
             // 1) Scan initial de l'arbre local
             scanLocal();
             Agent.log("%s: scan initial = %d fichiers", role, localManifest.size());
+            status.log(rootName, "dossier parcouru (" + localManifest.size() + " fichiers), comparaison avec l'autre poste...");
 
             // 1bis) Choix de conflit faits sans session (ou jamais partis), puis
             //       changements faits hors session, pousses AVANT notre manifeste
@@ -185,16 +206,14 @@ public final class SyncEngine {
             // 3) Envoi de notre manifeste au pair
             sendManifest();
 
-            // 4) Surveillance live
-            watcher = new Watcher(dir, this::excluded, 250, this::onLocalEvent);
-            watcher.start();
+            // 4) Ce qui a change depuis le debut du parcours, puis envoi live
+            replayEarly();
             Agent.log("%s: surveillance live active", role);
+            starting = false;
             status.recompute(rootName, true);
 
-            // 5) Thread de remontee d'etat vers le pair (pour l'IHM web)
-            Thread reporter = new Thread(this::statusLoop, "cotp-status");
-            reporter.setDaemon(true);
-            reporter.start();
+            // 5) Remontee d'etat vers le pair (pour l'IHM web)
+            if (!session.interactive()) startReporter();
 
             // run() bloque jusqu'a la fin du flux
             receiver.join();
@@ -219,6 +238,12 @@ public final class SyncEngine {
         }
     }
 
+    private void startReporter() {
+        Thread reporter = new Thread(this::statusLoop, "cotp-status");
+        reporter.setDaemon(true);
+        reporter.start();
+    }
+
     /** Remonte periodiquement l'etat de ce dossier au pair (cadre OP_STATUS). */
     private void statusLoop() {
         // Transport asynchrone : chaque cadre finit dans un lot sur le support.
@@ -240,7 +265,7 @@ public final class SyncEngine {
                     memo.save();
                     lastIndexSave = System.currentTimeMillis();
                 }
-                status.recompute(rootName, true);
+                if (!starting) status.recompute(rootName, true);
                 Status.Root r = status.root(rootName);
                 String payload = String.join("\t", status.host(), r.state.name(),
                         String.valueOf(r.remaining.get()), String.valueOf(r.conflicts), safe(r.lastLine));
@@ -290,6 +315,7 @@ public final class SyncEngine {
             // (node_modules, .git, target...). Sans ca, le parcours enumere des
             // dizaines de milliers de fichiers inutiles (90 s observes sur un vrai repo).
             Files.walkFileTree(dir, new SimpleFileVisitor<Path>() {
+                private int scanned;
                 @Override public FileVisitResult preVisitDirectory(Path d, BasicFileAttributes a) {
                     String rel = rel(d);
                     if (rel.isEmpty()) return FileVisitResult.CONTINUE;
@@ -306,6 +332,7 @@ public final class SyncEngine {
                     try {
                         long hash = Index.hashFile(p);
                         localManifest.put(rel, new Index.State(hash, a.lastModifiedTime().toMillis(), a.size()));
+                        if (++scanned % 500 == 0) status.log(rootName, "demarrage : parcours du dossier, " + scanned + " fichiers...");
                     } catch (IOException e) {
                         Agent.log("scan: %s illisible (%s)", rel, e.getMessage());
                     }
@@ -542,6 +569,32 @@ public final class SyncEngine {
     // =======================================================================
 
     private void onLocalEvent(Watcher.Event ev) {
+        synchronized (earlyLock) {
+            if (early != null) { early.put(ev.rel, ev.abs); return; }
+        }
+        liveEvent(ev);
+    }
+
+    /** Traite ce qui a change pendant le demarrage, sauf ce que le manifeste annonce deja. */
+    private void replayEarly() {
+        synchronized (earlyLock) {               // les evenements suivants attendent leur tour
+            for (Map.Entry<String, Path> e : early.entrySet()) {
+                // L'etat d'aujourd'hui, pas celui de l'evenement : le fichier a pu revenir depuis.
+                boolean there = Files.exists(e.getValue());
+                Index.State announced = localManifest.get(e.getKey());
+                try {
+                    if (there && announced != null && Files.isRegularFile(e.getValue())
+                            && Index.hashFile(e.getValue()) == announced.hash) continue;
+                } catch (IOException unreadable) {
+                    // illisible pour l'instant : liveEvent le dira dans le journal
+                }
+                liveEvent(new Watcher.Event(there ? Watcher.Kind.UPSERT : Watcher.Kind.DELETE, e.getKey(), e.getValue()));
+            }
+            early = null;
+        }
+    }
+
+    private void liveEvent(Watcher.Event ev) {
         try {
             if (excluded(ev.rel)) return;
             purgeSuppress();
