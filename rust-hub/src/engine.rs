@@ -457,7 +457,29 @@ impl Engine {
             peer.len()
         );
         let async_mode = !self.session.interactive();
+        // index lu AVANT l'etat local : un envoi live ecrit dans l'ordre inverse
+        let known: HashMap<String, i64> = lock(&self.index)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.hash))
+            .collect();
         let local: HashMap<String, State> = lock(&self.local).clone();
+
+        // Meme contenu des deux cotes : c'est la reference commune, meme si rien n'a
+        // ete transfere (dossier copie a la main, index perdu ou en retard). Sans
+        // elle, la premiere modification passerait pour une divergence.
+        {
+            let mut idx = lock(&self.index);
+            for (rel, mine) in &local {
+                if peer.get(rel).map(|t| t.hash) != Some(mine.hash) {
+                    continue;
+                }
+                let before = known.get(rel).copied();
+                // un envoi live a pu avancer l'index entre-temps : il a raison
+                if before != Some(mine.hash) && idx.get(rel).map(|s| s.hash) == before {
+                    idx.put(rel, *mine);
+                }
+            }
+        }
 
         // fichiers que le PAIR va nous pousser (compteur "restants")
         let mut incoming: i64 = 0;
@@ -834,8 +856,8 @@ impl Engine {
             lock(&self.memo).sent(rel);
         }
         let st = State::new(hash, mtime, size);
+        lock(&self.local).insert(rel.to_string(), st); // avant l'index (voir handle_manifest)
         lock(&self.index).put(rel, st);
-        lock(&self.local).insert(rel.to_string(), st);
         status::dec_remaining(&self.root_name);
         Ok(true)
     }

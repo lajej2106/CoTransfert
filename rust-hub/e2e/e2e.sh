@@ -56,6 +56,7 @@ reset() {
   echo "b du hub" > "$WORK/hub/B/b.txt"
   echo "cli-c" > "$WORK/cli/A/c.txt"
   echo "pareil" > "$WORK/cli/A/common.txt"
+  echo "pareil" > "$WORK/hub/A/common2.txt"; echo "pareil" > "$WORK/cli/A/common2.txt"
   head -c 3000000 /dev/urandom > "$WORK/cli/A/gros.bin"
 }
 
@@ -88,7 +89,12 @@ scenario() {
   wait_for "$T" gone "$WORK/cli/A/a.txt" && ok "suppression live sur le hub" || ko "suppression hub -> client"
   rm "$WORK/cli/A/dir/deep.txt"
   wait_for "$T" gone "$WORK/hub/A/dir/deep.txt" && ok "suppression live sur le client" || ko "suppression client -> hub"
-  copies_is "$WORK/hub/A" 0 && ok "aucun faux conflit" || ko "faux conflit"
+  # fichiers deja identiques avant la premiere synchro : jamais transferes, mais en phase
+  echo "pareil, modifie sur le client" > "$WORK/cli/A/common.txt"
+  wait_for "$T" has "$WORK/hub/A/common.txt" "modifie" && ok "fichier identique au depart, modifie sur le client" || ko "common.txt client -> hub"
+  echo "pareil, modifie sur le hub" > "$WORK/hub/A/common2.txt"
+  wait_for "$T" has "$WORK/cli/A/common2.txt" "modifie" && ok "fichier identique au depart, modifie sur le hub" || ko "common2.txt hub -> client"
+  { copies_is "$WORK/hub/A" 0 && copies_is "$WORK/cli/A" 0; } && ok "aucun faux conflit" || ko "faux conflit"
 }
 
 # Conflit (sessions coupees), resolution par l'API du hub, propagation du choix

@@ -409,6 +409,18 @@ public final class SyncEngine {
 
         final boolean async = !session.interactive();
 
+        // Meme contenu des deux cotes : c'est la reference commune, meme si rien n'a
+        // ete transfere (dossier copie a la main, index perdu ou en retard). Sans
+        // elle, la premiere modification passerait pour une divergence. L'index est lu
+        // AVANT l'etat local : un envoi live ecrit dans l'ordre inverse.
+        for (Map.Entry<String, Index.State> e : peer.entrySet()) {
+            String rel = e.getKey();
+            Index.State known = index.get(rel);
+            Index.State mine = localManifest.get(rel);
+            if (mine == null || mine.hash != e.getValue().hash) continue;
+            if (known == null || known.hash != mine.hash) index.align(rel, known, mine);
+        }
+
         // Q : fichiers que le PAIR va nous pousser (compteur "restants" cote reception)
         int incoming = 0;
         for (Map.Entry<String, Index.State> e : peer.entrySet()) {
@@ -632,8 +644,8 @@ public final class SyncEngine {
         }
         if (choice) memo.sent(rel);
         Index.State st = new Index.State(hash, mtime, size);
+        localManifest.put(rel, st);      // avant l'index (voir handleManifest)
         index.put(rel, st);
-        localManifest.put(rel, st);
         status.decRemaining(rootName);   // un fichier envoye de moins
         return true;
     }

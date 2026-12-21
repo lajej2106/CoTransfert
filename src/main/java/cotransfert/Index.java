@@ -43,6 +43,10 @@ public final class Index {
 
     public State get(String rel) { return map.get(rel); }
     public void put(String rel, State s) { map.put(rel, s); dirty = true; }
+    /** Pose {@code now} seulement si l'entree est toujours {@code known} (null : absente). */
+    public void align(String rel, State known, State now) {
+        if (known == null ? map.putIfAbsent(rel, now) == null : map.replace(rel, known, now)) dirty = true;
+    }
     public void remove(String rel) { if (map.remove(rel) != null) dirty = true; }
     public boolean isEmpty() { return map.isEmpty(); }
 
