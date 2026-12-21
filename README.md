@@ -629,7 +629,9 @@ Protocole, états, sécurité et points restant à valider sur de vrais postes :
 **Prérequis** : un JDK ≥ 21 pour compiler, un Java ≥ 21 (JRE ou JDK) sur chaque
 poste pour exécuter. Aucun droit admin nulle part.
 
-**Compiler le jar** :
+**Compiler le jar** : `outils\compiler.cmd` sous Windows (double-clic possible),
+`outils/compiler.sh` sous Linux et macOS. Le script trouve le JDK (ou le prend dans
+`COTRANSFERT_JDK`) et ne remplace `cotransfert.jar` que si tout a réussi. À la main :
 
 ```bash
 javac --release 21 -d build/classes $(find src/main/java -name '*.java')
