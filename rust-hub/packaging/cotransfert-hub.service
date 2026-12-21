@@ -14,7 +14,7 @@ Type=simple
 ExecStart=%h/cotransfert/cotransfert-hub --config %h/cotransfert/cotransfert.conf
 Restart=on-failure
 RestartSec=10
-# Le hub se relance lui-meme (code 75) apres un changement de reglage par l'API.
+# Le hub relance lui-meme son travailleur apres un incident.
 SuccessExitStatus=0
 
 [Install]

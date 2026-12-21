@@ -1,34 +1,20 @@
 # CoTransfert - configuration du HUB (cotransfert-hub, Rust).
-# Meme format que l'agent Java : un fichier ecrit par la page Java reste lisible.
+# Le hub relie deux clients et transmet leurs fichiers sans rien garder.
 role=hub
-# Le hub est maitre par defaut (arbitrage des conflits).
-# master=true
-# keep-both (defaut, jamais de perte), master-wins ou newer-wins.
-conflict=keep-both
-# Dossiers a synchroniser : root.<NomLogique>=<chemin local>.
-# Le NomLogique doit etre identique sur le client ; le chemin, non.
-root.MonProjet=/srv/sync/MonProjet
-# Deuxieme client sur le meme dossier : un autre nom, le meme chemin. Le hub relaie
-# les changements d'un client a l'autre. Jamais deux postes sous le meme nom.
-# root.MonProjet-poste2=/srv/sync/MonProjet
-# Canal : direct (cable USB-C / Thunderbolt, ou tout lien ou le client joint le hub),
-# drime (stockage en ligne Drime) ou disque (dossier relais). Le meme sur les deux postes.
+# Un nom par client, avec la MEME valeur pour les deux. La valeur est une simple
+# etiquette, jamais ouverte. Le premier nom est le maitre (arbitrage des conflits).
+# Sur chaque client : root.<SonNom>=<son chemin local>. Jamais deux postes sous le meme nom.
+root.MonProjet=MonProjet
+root.MonProjet-poste2=MonProjet
+# Seul canal du relais.
 channel=direct
-# Secret partage, identique sur les deux postes (16 caracteres minimum ; generer :
-# cotransfert-hub --new-secret). Obligatoire pour drime, et pour un client qui
-# n'est pas sur le lien direct (169.254/16) ni la boucle locale.
+# Secret partage, identique sur les trois postes (16 caracteres minimum ; generer :
+# cotransfert-hub --new-secret). Obligatoire pour un client qui n'est pas sur le
+# lien direct (169.254/16) ni la boucle locale.
 # secret=
 # discovery=link (lien direct seulement, defaut) ou lan (reseaux prives aussi).
 discovery=link
-# Canal drime : jeton personnel, dossier de transit, espace (0 = personnel).
-# drime.token=
-# drime.folder=CoTransfertRelais
-# drime.workspace=0
-# Canal disque : dossier relais accessible aux deux postes.
-# relay=/mnt/relais
-# Proxy des canaux en ligne : system (variables HTTPS_PROXY...), none ou hote:port.
-# proxy=system
-# Relais clavier-souris entre deux clients (canal direct et secret obligatoires ;
-# a activer aussi sur les deux clients). km.clipboard=false bloque le texte copie.
+# Relais clavier-souris entre les deux clients (secret obligatoire ; a activer aussi
+# sur les deux clients). km.clipboard=false bloque le texte copie.
 # km.enabled=false
 # km.clipboard=true

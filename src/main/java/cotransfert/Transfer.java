@@ -47,6 +47,40 @@ public final class Transfer {
     // 7 et 8 : OP_RESOLVED et OP_RESOLVED_ACK (voir SyncEngine)
     public static final int OP_KM = 9;        // 1er cadre d'une connexion dediee au partage clavier-souris (voir KmLink)
 
+    /**
+     * Cadre "pret" : OP_PING portant ce chemin (octet NUL, impossible pour un vrai
+     * fichier). Le hub l'envoie quand l'echange peut commencer ; un hub qui relaie
+     * deux clients attend pour cela que les deux soient la. {@code hash} designe
+     * celui qui arbitre ({@link #READY_MASTER}, {@link #READY_SLAVE}), ou 0.
+     */
+    static final String READY_PATH = "\0PRET";
+    static final long READY_MASTER = 1, READY_SLAVE = 2;
+
+    static boolean isReady(Msg m) { return m.op == OP_PING && READY_PATH.equals(m.relPath); }
+
+    static void sendReady(Session s) throws IOException {
+        Msg m = new Msg();
+        m.op = OP_PING; m.relPath = READY_PATH; m.size = 0;
+        s.sendFile(m, null);
+    }
+
+    /** Session dont le premier en-tete a deja ete lu : il est rendu au premier {@link #recvHeader}. */
+    static Session unread(Session in, Msg first) {
+        return new Session() {
+            private Msg head = first;
+            @Override public void sendFile(Msg m, InputStream src) throws IOException { in.sendFile(m, src); }
+            @Override public Msg recvHeader() throws IOException {
+                Msg m = head;
+                head = null;
+                return m != null ? m : in.recvHeader();
+            }
+            @Override public void copyContentTo(Msg m, OutputStream dst) throws IOException { in.copyContentTo(m, dst); }
+            @Override public void close() { in.close(); }
+            @Override public boolean interactive() { return in.interactive(); }
+            @Override public String channel() { return in.channel(); }
+        };
+    }
+
     private Transfer() { }
 
     static void tune(Socket s) throws IOException {

@@ -978,6 +978,7 @@ public final class Agent {
                     l.lock();
                     try {
                         st.setChannelState(name, "direct", Status.CH_ACTIVE, "");
+                        Transfer.sendReady(s);   // le client n'attend pas la fin de notre parcours du dossier
                         new SyncEngine(Paths.get(local), master, policy)
                                 .run(directSession(name, "hub", Paths.get(local), s, channels), "hub[" + name + "]", name);
                     } finally {
@@ -1050,9 +1051,18 @@ public final class Agent {
                     hello.op = Transfer.OP_HELLO; hello.relPath = name; hello.size = 0;
                     hello.hash = Transfer.PROTO_VERSION;
                     s.sendFile(hello, null);
+                    // Rien n'est parcouru ni envoye avant le premier cadre du hub : un hub qui
+                    // relaie deux clients peut attendre l'autre poste longtemps, et une
+                    // suppression partie trop tot serait oubliee ici sans arriver la-bas.
+                    st.setChannelState(name, "direct", Status.CH_WAITING, "connecte au hub, en attente de l'autre poste");
+                    Transfer.Msg first = s.recvHeader();
+                    boolean ready = Transfer.isReady(first);
+                    Transfer.Session in = ready ? s : Transfer.unread(s, first);
+                    // Entre deux clients, c'est le hub qui dit lequel est maitre : jamais deux.
+                    boolean arbiter = ready && first.hash != 0 ? first.hash == Transfer.READY_MASTER : master;
                     st.setChannelState(name, "direct", Status.CH_ACTIVE, "");
-                    new SyncEngine(Paths.get(local), master, policy)
-                            .run(directSession(name, "client", Paths.get(local), s, channels), "client[" + name + "]", name);
+                    new SyncEngine(Paths.get(local), arbiter, policy)
+                            .run(directSession(name, "client", Paths.get(local), in, channels), "client[" + name + "]", name);
                 } catch (Exception ex) {
                     log("client[%s]: session interrompue (%s)", name, ex.getMessage());
                 } finally {

@@ -17,7 +17,7 @@
 //! plus attend qu'une place se libere. Les frappes et le presse-papiers passent en
 //! memoire seulement : jamais journalises, jamais sur le disque.
 
-use crate::session::{Session, TcpSession};
+use crate::session::TcpSession;
 use crate::status;
 use std::collections::VecDeque;
 use std::io::{self, Read};

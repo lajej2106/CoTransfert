@@ -29,9 +29,11 @@ pub const OP_KM: u8 = 9; // connexion dediee clavier-souris
 /// Version du protocole de cadres, annoncee dans le champ `hash` du HELLO.
 pub const PROTO_VERSION: i64 = 2;
 
-/// Chemin sentinelle du manifeste : contient un octet NUL, impossible pour un
-/// vrai chemin relatif (identique a `SyncEngine.MANIFEST_PATH`).
-pub const MANIFEST_PATH: &str = "\u{0000}MANIFEST";
+/// Cadre "pret" du hub : OP_PING portant ce chemin (octet NUL, impossible pour un
+/// vrai fichier ; identique a `Transfer.READY_PATH`). `hash` dit qui arbitre.
+pub const READY_PATH: &str = "\u{0000}PRET";
+pub const READY_MASTER: i64 = 1;
+pub const READY_SLAVE: i64 = 2;
 
 /// `base` : l'emetteur ne sait pas ce que le pair possede.
 pub const BASE_UNKNOWN: i64 = i64::MIN;

@@ -379,9 +379,9 @@ de données). Les points ci-dessous sont la réflexion d'origine.
 
 ## 5. Ouverture à d'autres contextes
 
-- **Plus de deux postes** : fait dans le hub Rust (un nom de dossier par client,
-  même chemin sur le hub, voir `rust-hub/README.md`) ; reste à porter dans le
-  hub Java.
+- **Plus de deux postes** : le hub Rust relie **deux** clients sans garder de
+  fichier (voir `rust-hub/README.md`). Au-delà, il faudrait un index par autre
+  poste dans l'agent Java.
 - **Autres systèmes** : le cœur Java est portable ; la découverte (`arp -a`) et
   les lanceurs sont à décliner pour Linux et macOS.
 - **Lanceurs** : variante `.cmd` complète pour les postes où PowerShell est

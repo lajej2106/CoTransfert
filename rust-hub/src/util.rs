@@ -15,37 +15,12 @@ pub fn system_millis(t: Option<SystemTime>) -> i64 {
         .unwrap_or(0)
 }
 
-/// Date de modification d'un fichier en millis epoch (0 si illisible).
-pub fn mtime_millis(p: &Path) -> i64 {
-    fs::metadata(p)
-        .and_then(|m| m.modified())
-        .ok()
-        .map(|t| system_millis(Some(t)))
-        .unwrap_or(0)
-}
-
-/// Pose la date de modification d'un fichier (sans effet en cas d'echec).
-pub fn set_mtime(p: &Path, millis: i64) {
-    if millis <= 0 {
-        return;
-    }
-    if let Ok(f) = fs::OpenOptions::new().write(true).open(p) {
-        let _ = f.set_modified(UNIX_EPOCH + Duration::from_millis(millis as u64));
-    }
-}
-
 /// Horloge monotone en millis (delais, caches).
 pub fn mono_millis() -> u64 {
     use std::sync::OnceLock;
     use std::time::Instant;
     static T0: OnceLock<Instant> = OnceLock::new();
     T0.get_or_init(Instant::now).elapsed().as_millis() as u64
-}
-
-/// "yyyyMMdd-HHmmss" en UTC (15 caracteres), le format des copies de conflit.
-pub fn stamp(epoch_secs: i64) -> String {
-    let (y, m, d, hh, mm, ss) = civil(epoch_secs);
-    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
 }
 
 /// "yyyy-MM-dd HH:mm:ss" UTC, pour le journal.
@@ -118,6 +93,7 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     b
 }
 
+#[cfg(test)]
 pub fn random_u64() -> u64 {
     u64::from_le_bytes(random_bytes::<8>())
 }
@@ -170,8 +146,7 @@ mod tests {
 
     #[test]
     fn stamp_known_epochs() {
-        assert_eq!(stamp(1_609_459_200), "20210101-000000");
-        assert_eq!(stamp(0), "19700101-000000");
+        assert_eq!(log_stamp(1_609_459_200_000), "2021-01-01 00:00:00Z");
         assert_eq!(civil_from_days(18_321), (2020, 2, 29));
     }
 

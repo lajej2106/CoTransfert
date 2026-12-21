@@ -1,7 +1,5 @@
 //! Session : un flux ORDONNE et FIABLE de cadres dans chaque sens (contrat de
-//! `Transfer.Session` cote Java). Le moteur ne connait que ce trait ; deux
-//! implementations : `TcpSession` (lien direct, en clair ou chiffre) et
-//! `MailboxSession` (canaux par lots : drime, disque).
+//! `Transfer.Session` cote Java), sur une connexion TCP en clair ou chiffree.
 
 use crate::crypto::{self, Key};
 use crate::frame::{self, Header};
@@ -10,32 +8,6 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
-
-pub trait Session: Send + Sync {
-    /// Ecrit l'en-tete puis streame `h.size` octets depuis `src`. Sur pour plusieurs threads.
-    fn send(&self, h: &Header, src: &mut dyn Read) -> io::Result<()>;
-    /// Prochain en-tete (bloquant). Une erreur signifie la fin de session.
-    fn recv_header(&self) -> io::Result<Header>;
-    /// Consomme exactement le contenu du dernier en-tete vers `dst` (None = jeter).
-    fn copy_content(&self, h: &Header, dst: Option<&mut dyn Write>) -> io::Result<()>;
-    fn close(&self);
-    /// false = transport asynchrone a forte latence (lots).
-    fn interactive(&self) -> bool {
-        true
-    }
-    fn channel(&self) -> String {
-        "direct".into()
-    }
-    /// Cause en langage courant de la derniere erreur fatale ("" si aucune).
-    fn fatal_error(&self) -> String {
-        String::new()
-    }
-}
-
-/// Cadre de controle sans contenu.
-pub fn send_control(s: &dyn Session, h: &Header) -> io::Result<()> {
-    s.send(h, &mut io::empty())
-}
 
 struct Recv {
     r: Box<dyn Read + Send>,
@@ -141,22 +113,11 @@ impl TcpSession {
         w.write_all(bytes)?;
         w.flush()
     }
-}
 
-/// Keepalive TCP (detection d'un pair disparu sans fermeture) et tampons larges.
-pub fn tune(sock: &TcpStream) {
-    let _ = sock.set_nodelay(true);
-    let s = socket2::SockRef::from(sock);
-    let _ = s.set_send_buffer_size(8 << 20);
-    let _ = s.set_recv_buffer_size(8 << 20);
-    let ka = socket2::TcpKeepalive::new()
-        .with_time(Duration::from_secs(30))
-        .with_interval(Duration::from_secs(10));
-    let _ = s.set_tcp_keepalive(&ka);
-}
+    // --- Cadres -----------------------------------------------------------------
 
-impl Session for TcpSession {
-    fn send(&self, h: &Header, src: &mut dyn Read) -> io::Result<()> {
+    /// Ecrit l'en-tete puis `h.size` octets de `src`. Sur pour plusieurs threads.
+    pub fn send(&self, h: &Header, src: &mut dyn Read) -> io::Result<()> {
         let mut w = self.send.lock().unwrap_or_else(|e| e.into_inner());
         let r = frame::write_frame(&mut *w, h, src).and_then(|_| w.flush());
         if r.is_err() {
@@ -167,7 +128,8 @@ impl Session for TcpSession {
         r
     }
 
-    fn recv_header(&self) -> io::Result<Header> {
+    /// Prochain en-tete (bloquant). Une erreur signifie la fin de session.
+    pub fn recv_header(&self) -> io::Result<Header> {
         let mut g = self.recv.lock().unwrap_or_else(|e| e.into_inner());
         if g.left > 0 {
             let left = g.left;
@@ -192,18 +154,39 @@ impl Session for TcpSession {
         Ok(h)
     }
 
-    fn copy_content(&self, h: &Header, dst: Option<&mut dyn Write>) -> io::Result<()> {
+    /// Transmet a `to` le cadre dont l'en-tete vient d'etre lu, contenu compris, au
+    /// fil de l'eau : jamais le fichier entier en memoire.
+    pub fn forward(&self, h: &Header, to: &TcpSession) -> io::Result<()> {
+        let mut g = self.recv.lock().unwrap_or_else(|e| e.into_inner());
+        g.left = 0;
+        to.send(h, &mut *g)
+    }
+
+    /// Consomme le contenu du dernier en-tete vers `dst` (None = jeter).
+    pub fn copy_content(&self, h: &Header, dst: Option<&mut dyn Write>) -> io::Result<()> {
         let mut g = self.recv.lock().unwrap_or_else(|e| e.into_inner());
         let n = g.left;
         g.left = 0;
         frame::copy_content(&mut *g, dst, n, &h.rel_path)
     }
 
-    fn close(&self) {
+    pub fn close(&self) {
         if !self.closed.swap(true, Ordering::SeqCst) {
             let _ = self.sock.shutdown(Shutdown::Both);
         }
     }
+}
+
+/// Keepalive TCP (detection d'un pair disparu sans fermeture) et tampons larges.
+pub fn tune(sock: &TcpStream) {
+    let _ = sock.set_nodelay(true);
+    let s = socket2::SockRef::from(sock);
+    let _ = s.set_send_buffer_size(8 << 20);
+    let _ = s.set_recv_buffer_size(8 << 20);
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    let _ = s.set_tcp_keepalive(&ka);
 }
 
 impl Drop for TcpSession {

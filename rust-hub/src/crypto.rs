@@ -73,6 +73,7 @@ fn gcm(key: &[u8; 32]) -> Aes256Gcm {
     <Aes256Gcm as KeyInit>::new_from_slice(key).expect("cle AES-256")
 }
 
+#[cfg(test)]
 fn gcm_seal(key: &[u8; 32], seq: u64, aad: &[u8], plain: &[u8]) -> io::Result<Vec<u8>> {
     let n = nonce(seq);
     gcm(key)
@@ -91,6 +92,7 @@ const SEAL_VERSION: u8 = 1;
 const SEAL_SALT_LEN: usize = 16;
 pub const SEAL_OVERHEAD: usize = 1 + SEAL_SALT_LEN + TAG_LEN;
 
+#[cfg(test)]
 pub fn seal(k: &Key, seq: u64, aad: &[u8], plain: &[u8]) -> io::Result<Vec<u8>> {
     let mut head = [0u8; 1 + SEAL_SALT_LEN];
     head[0] = SEAL_VERSION;
