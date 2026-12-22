@@ -144,6 +144,10 @@ ignore l'événement qu'il déclenchera sur ce fichier si le hash correspond.
   - **`newer-wins`** : la date de modification la plus récente gagne.
 - **Index persistant** `(chemin → hash, mtime, taille)` dans `.cotransfert/index.tsv`
   pour détecter la divergence et survivre aux redémarrages.
+- **Parcours rapide à la reconnexion** : `.cotransfert/scan-cache.tsv` garde
+  l'empreinte de chaque fichier ; un fichier dont la taille et la date n'ont pas
+  changé n'est pas relu. Un fichier modifié dans les 3 s qui précèdent le parcours
+  est toujours relu, et tout le dossier est relu au moins une fois par 24 h.
 - Le `.syncignore` ne produit jamais de copie `.conflict` : c'est un fichier de
   contrôle, le **maître** l'impose au pair.
 

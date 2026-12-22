@@ -310,6 +310,8 @@ public final class SyncEngine {
 
     private void scanLocal() {
         localManifest.clear();
+        long t0 = System.currentTimeMillis();
+        ScanCache cache = new ScanCache(metaDir, t0);
         try {
             // walkFileTree + SKIP_SUBTREE : on NE descend PAS dans les dossiers exclus
             // (node_modules, .git, target...). Sans ca, le parcours enumere des
@@ -330,8 +332,11 @@ public final class SyncEngine {
                     String rel = rel(p);
                     if (excluded(rel)) return FileVisitResult.CONTINUE;
                     try {
-                        long hash = Index.hashFile(p);
-                        localManifest.put(rel, new Index.State(hash, a.lastModifiedTime().toMillis(), a.size()));
+                        long mtime = a.lastModifiedTime().toMillis(), size = a.size();
+                        Long known = cache.lookup(rel, size, mtime);
+                        long hash = known != null ? known : Index.hashFile(p);
+                        cache.record(rel, size, mtime, hash, known != null);
+                        localManifest.put(rel, new Index.State(hash, mtime, size));
                         if (++scanned % 500 == 0) status.log(rootName, "demarrage : parcours du dossier, " + scanned + " fichiers...");
                     } catch (IOException e) {
                         Agent.log("scan: %s illisible (%s)", rel, e.getMessage());
@@ -344,7 +349,12 @@ public final class SyncEngine {
             });
         } catch (IOException e) {
             Agent.log("scan: parcours impossible (%s)", e.getMessage());
+            return;   // parcours incomplet : on garde l'ancien cache
         }
+        cache.save();
+        Agent.log("%s: scan, %d fichier(s) lu(s), %d inchange(s) repris du cache%s, en %d s",
+                role, cache.read, cache.reused, cache.full() ? " (relecture complete)" : "",
+                (System.currentTimeMillis() - t0) / 1000);
     }
 
     // =======================================================================

@@ -113,6 +113,7 @@ java -cp "build/classes;build/test-classes" cotransfert.ConflictsTest <dossier-d
 java -cp "build/classes;build/test-classes" cotransfert.ReconcileDeadlockTest <dossier-de-travail>
 java -cp "build/classes;build/test-classes" cotransfert.LockedFileTest <dossier-de-travail>
 java -cp "build/classes;build/test-classes" cotransfert.StartupWatchTest <dossier-de-travail>
+java -cp "build/classes;build/test-classes" cotransfert.ScanCacheTest <dossier-de-travail>
 java -cp "build/classes;build/test-classes" cotransfert.SetupApiTest <dossier-de-travail>
 java -cp "build/classes;build/test-classes" cotransfert.UpdateTest <dossier-de-travail>
 java -cp "build/classes;build/test-classes" cotransfert.KmTest <dossier-de-travail>
