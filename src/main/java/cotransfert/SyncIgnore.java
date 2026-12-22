@@ -89,6 +89,17 @@ public final class SyncIgnore {
     }
 
     /**
+     * Vrai pour un fichier de presence de l'edition partagee
+     * (".cotransfert-live/.../poste.here") : un battement reecrit sans cesse par un
+     * seul poste, sans contenu a proteger. Les ".ops" voisins, eux, portent les
+     * modifications : ils suivent les regles de conflit ordinaires.
+     */
+    public static boolean presence(String rel) {
+        return rel != null && rel.endsWith(".here")
+                && (rel.startsWith(".cotransfert-live/") || rel.contains("/.cotransfert-live/"));
+    }
+
+    /**
      * Empreinte (meme calcul que {@link Index#hashFile}) du modele commente cree
      * d'office. Un .syncignore encore egal au modele n'exprime aucun choix de
      * l'utilisateur : il ne doit jamais l'emporter sur un .syncignore modifie.

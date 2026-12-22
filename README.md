@@ -148,6 +148,9 @@ ignore l'événement qu'il déclenchera sur ce fichier si le hash correspond.
   l'empreinte de chaque fichier ; un fichier dont la taille et la date n'ont pas
   changé n'est pas relu. Un fichier modifié dans les 3 s qui précèdent le parcours
   est toujours relu, et tout le dossier est relu au moins une fois par 24 h.
+- Un fichier de présence de l'édition partagée (`.cotransfert-live/…/*.here`) ne
+  produit jamais de copie `.conflict` : le battement le plus récent l'emporte. Les
+  `.ops` voisins, qui portent les modifications, suivent les règles ordinaires.
 - Le `.syncignore` ne produit jamais de copie `.conflict` : c'est un fichier de
   contrôle, le **maître** l'impose au pair.
 

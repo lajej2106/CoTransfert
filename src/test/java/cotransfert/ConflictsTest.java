@@ -31,6 +31,8 @@ import java.util.regex.Pattern;
  *      le conflit revient des deux cotes, puis se regle ;
  *   7. "ma version" alors que mon fichier a disparu : la suppression est propagee ;
  *   8. une copie ".conflict-peer-" n'est jamais transmise au pair ;
+ *  10. fichier de presence (".cotransfert-live/.../x.here") : le plus recent gagne,
+ *      sans copie ; un ".ops" voisin garde les regles ordinaires ;
  *   9. refus : chemins arbitraires, "..", chemin absolu, dossier ou conflit inconnu.
  *
  * Usage : java -cp <classes> cotransfert.ConflictsTest <dossier de travail>
@@ -61,6 +63,7 @@ public final class ConflictsTest {
             testMineGone();
             testCopiesStayLocal();
             testRefusals();
+            testPresence();
             wipe(work);
             System.out.println("CONFLICTS TEST: OK");
             System.exit(0);
@@ -625,6 +628,28 @@ public final class ConflictsTest {
             }
         });
         return out;
+    }
+
+    private static void testPresence() throws Exception {
+        step("10. fichier de presence : le plus recent gagne, sans copie de conflit");
+        String here = "sous/.cotransfert-live/abc/poste-1.here", ops = "sous/.cotransfert-live/abc/poste-1.1.ops";
+        check(SyncIgnore.presence(here) && SyncIgnore.presence(".cotransfert-live/abc/p.here")
+                && !SyncIgnore.presence(ops) && !SyncIgnore.presence("sous/a.here"), "regle de presence");
+        try (World w = world("t10", here, ops)) {
+            Post hub = w.hub, cli = w.cli;
+            for (boolean hubNewer : new boolean[]{ true, false }) {
+                w.cut(true);
+                (hubNewer ? cli : hub).write(here, "ancien battement " + hubNewer + "\n");
+                Thread.sleep(50);
+                (hubNewer ? hub : cli).write(here, "dernier battement " + hubNewer + "\n");
+                Thread.sleep(1200);
+                w.cut(false);
+                w.converge("presence, le plus recent sur le " + (hubNewer ? "hub" : "client"));
+                check(hub.read(here).equals("dernier battement " + hubNewer + "\n"), "le plus ancien a gagne");
+            }
+            check(hub.detected() == 0 && cli.detected() == 0, "conflit signale sur un fichier de presence");
+            w.conflict(ops);
+        }
     }
 
     private static void wipe(Path root) throws Exception {

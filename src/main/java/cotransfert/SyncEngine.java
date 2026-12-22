@@ -857,6 +857,21 @@ public final class SyncEngine {
         if (any) Conflicts.changed(rootName);
     }
 
+    /** Retire les copies de conflit d'un fichier de presence, laissees par une version anterieure de l'agent. */
+    private void dropPresenceCopies(String rel) {
+        java.util.List<String> copies = Conflicts.copiesOf(rootName, rel);
+        if (copies.isEmpty()) return;
+        for (String c : copies) {
+            try {
+                Files.deleteIfExists(dir.resolve(c));
+                Agent.log("[CONFLIT] %s : fichier de presence, copie %s retiree", rel, c);
+            } catch (IOException e) {
+                Agent.log("conflits: copie %s non retiree (%s)", c, e.getMessage());
+            }
+        }
+        Conflicts.changed(rootName);
+    }
+
     /** Vrai si une copie en attente de ce fichier a deja ce contenu. */
     private boolean alreadyKept(String rel, long hash) {
         for (String c : Conflicts.copiesOf(rootName, rel)) {
@@ -1025,6 +1040,21 @@ public final class SyncEngine {
             index.put(rel, new Index.State(m.hash, m.modTime, m.size));
             memo.dropMine(rel);
             dropSettledCopies(rel, m.hash, choice != null ? choice.discarded() : null);
+            return;
+        }
+
+        // Presence de l'edition partagee : le battement le plus recent l'emporte, jamais
+        // de copie de conflit. Une version plus ancienne (retour tardif) est jetee.
+        if (localHash != null && SyncIgnore.presence(rel)) {
+            long localMtime = Files.getLastModifiedTime(target).toMillis();
+            if (m.modTime > localMtime || (m.modTime == localMtime && m.hash > localHash)) {
+                applyTmp(tmp, target, rel, m.hash);
+                index.put(rel, new Index.State(m.hash, m.modTime, m.size));
+            } else {
+                Files.deleteIfExists(tmp);
+            }
+            memo.dropMine(rel);
+            dropPresenceCopies(rel);
             return;
         }
 
